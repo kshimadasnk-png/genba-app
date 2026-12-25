@@ -2080,3 +2080,146 @@ window.addEventListener('resize', () => {
 </script>
 </body>
 </html>
+<!-- ===== バックアップ機能（ここから） ===== -->
+<script>
+(function () {
+  const STORES = ['drawings', 'pdfFiles', 'pins', 'photos', 'photoFiles', 'inks'];
+  const MAGIC = 'GENBABK1';
+  let outFile = null;
+
+  // 上の時刻の帯とボタンが重ならないように空ける（被るなら80、空きすぎなら56）
+  if (window.navigator.standalone === true) {
+    document.documentElement.style.setProperty('--sat-min', '68px');
+  }
+
+  $('ver').textContent = $('ver').textContent.replace(/ver [\d.]+/, 'ver 7.0');
+
+  const open = document.createElement('button');
+  open.textContent = 'バックアップ';
+  document.querySelector('header .spacer').before(open);
+
+  const box = document.createElement('div');
+  box.hidden = true;
+  box.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:30;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);padding:16px';
+  box.innerHTML = '<div style="background:#fff;border-radius:10px;padding:16px;width:100%;max-width:440px;display:flex;flex-direction:column;gap:12px">'
+    + '<b>バックアップ</b><div id="bkMsg"></div>'
+    + '<button id="bkMake" class="primary">データを書き出す</button>'
+    + '<button id="bkSave" class="primary" hidden>保存先を選ぶ</button>'
+    + '<label class="btn" style="text-align:center">バックアップを読み込む<input type="file" id="bkFile" hidden></label>'
+    + '<button id="bkClose">閉じる</button></div>';
+  document.body.appendChild(box);
+
+  const msg = (t) => { $('bkMsg').textContent = t; };
+  const errText = (e) => (e && e.message) ? e.message : String(e);
+
+  open.addEventListener('click', () => {
+    if (!db) return;
+    outFile = null;
+    $('bkSave').hidden = true;
+    msg('すべての図面・ピン・写真・手書きを1つのファイルにします。');
+    box.hidden = false;
+  });
+  $('bkClose').addEventListener('click', () => { box.hidden = true; outFile = null; });
+
+  /* 書き出し */
+  $('bkMake').addEventListener('click', async () => {
+    try {
+      msg('作成中…');
+      const stores = {};
+      const bins = [];
+      for (const name of STORES) {
+        const list = await tx(name, 'readonly', (s) => s.getAll());
+        stores[name] = list.map((rec) => {
+          if (!(rec.data instanceof ArrayBuffer)) return rec;
+          bins.push(new Blob([rec.data]));
+          return Object.assign({}, rec, { data: { bin: bins.length - 1 } });
+        });
+      }
+      const json = new Blob([JSON.stringify({
+        stores: stores,
+        sizes: bins.map((b) => b.size),
+        title: $('lgTitle').value
+      })]);
+      const len = new Uint32Array([json.size]);
+      const d = new Date();
+      const p = (n) => String(n).padStart(2, '0');
+      const name = '写真台帳バックアップ_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate())
+        + '_' + p(d.getHours()) + p(d.getMinutes()) + '.genba';
+      outFile = new File([MAGIC, len, json, ...bins], name, { type: 'application/octet-stream' });
+      $('bkSave').hidden = false;
+      msg('できました（' + (outFile.size / 1048576).toFixed(1) + 'MB）。「保存先を選ぶ」を押してください。');
+    } catch (e) {
+      msg('書き出しに失敗しました：' + errText(e));
+    }
+  });
+
+  $('bkSave').addEventListener('click', async () => {
+    if (!outFile) return;
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [outFile] })) {
+        await navigator.share({ files: [outFile] });
+        return;
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(outFile);
+    a.download = outFile.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  });
+
+  /* 読み込み（今のデータと置き換える） */
+  $('bkFile').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      msg('確認中…');
+      const buf = await file.arrayBuffer();
+      if (buf.byteLength < 12 || new TextDecoder().decode(buf.slice(0, 8)) !== MAGIC) {
+        throw new Error('このアプリのバックアップファイルではありません');
+      }
+      const len = new Uint32Array(buf.slice(8, 12))[0];
+      const info = JSON.parse(new TextDecoder().decode(buf.slice(12, 12 + len)));
+      let pos = 12 + len;
+      const bins = info.sizes.map((size) => {
+        const part = buf.slice(pos, pos + size);
+        pos += size;
+        return part;
+      });
+      if (pos !== buf.byteLength) throw new Error('ファイルが壊れているか、途中で切れています');
+      if (!confirm('今このiPadにあるデータはすべて消えて、バックアップの内容に置き換わります。\nよろしいですか？')) {
+        msg('読み込みを中止しました。');
+        return;
+      }
+      // まとめて1回で書き込む（途中で失敗したら、元のデータが残る）
+      await new Promise((resolve, reject) => {
+        const t = db.transaction(STORES, 'readwrite');
+        t.oncomplete = resolve;
+        t.onabort = t.onerror = () => reject(t.error || new Error('保存できませんでした'));
+        try {
+          for (const name of STORES) {
+            const s = t.objectStore(name);
+            s.clear();
+            for (const rec of info.stores[name]) {
+              if (rec.data && rec.data.bin !== undefined) rec.data = bins[rec.data.bin];
+              s.put(rec);
+            }
+          }
+        } catch (err) {
+          t.abort();
+          reject(err);
+        }
+      });
+      try { localStorage.setItem('genba-ledger-title', info.title || ''); } catch (err) {}
+      alert('読み込みました。アプリを再表示します。');
+      location.reload();
+    } catch (err) {
+      msg('読み込みに失敗しました：' + errText(err));
+    }
+  });
+})();
+</script>
+<!-- ===== バックアップ機能（ここまで） ===== -->
