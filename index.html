@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="写真台帳">
 <title>現場写真台帳</title>
 <style>
   * { box-sizing: border-box; }
@@ -29,6 +32,13 @@
   button.primary { background: #2563eb; color: #fff; }
   button.small { font-size: 13px; padding: 4px 10px; }
   main { flex: 1; display: flex; min-height: 0; }
+
+  /* エラー表示 */
+  #errBox {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 100;
+    max-height: 40%; overflow: auto; padding: 8px 12px;
+    background: #b91c1c; color: #fff; font-size: 14px;
+  }
 
   /* 手書きの道具バー */
   .inkbar {
@@ -61,11 +71,11 @@
     margin: calc(var(--pin, 32px) / -2) 0 0 calc(var(--pin, 32px) / -2);
     display: flex; align-items: center; justify-content: center;
     border-radius: 50%; border: 2px solid #fff;
-    background: #dc2626; color: #fff; font-weight: bold;
+    background: #2563eb; color: #fff; font-weight: bold;
     font-size: calc(var(--pin, 32px) * 0.45);
     box-shadow: 0 1px 4px rgba(0,0,0,.5); cursor: pointer;
   }
-  .pin.selected { background: #2563eb; z-index: 1; }
+  .pin.selected { background: #dc2626; z-index: 1; }
 
   /* 右側パネル */
   aside {
@@ -133,15 +143,45 @@
 </head>
 <body>
 
+<div id="errBox" hidden></div>
+<script>
+// エラーが起きたら画面の下に表示する（原因を調べるため）
+(function () {
+  var box = document.getElementById('errBox');
+  function show(msg) {
+    if (box.hidden) {
+      box.textContent = '⚠ エラーが出ています（タップで閉じる）';
+      box.hidden = false;
+    }
+    if (box.childNodes.length > 8) return;
+    var p = document.createElement('div');
+    p.textContent = msg;
+    box.appendChild(p);
+  }
+  box.addEventListener('click', function () { box.hidden = true; box.textContent = ''; });
+  window.addEventListener('error', function (e) {
+    if (e.target && e.target.tagName === 'SCRIPT') {
+      show('部品を読み込めませんでした：' + e.target.src);
+    } else if (e.message) {
+      show('エラー：' + e.message + '（' + (e.lineno || '?') + '行目）');
+    }
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason;
+    show('エラー：' + ((r && r.message) ? r.message : String(r)));
+  });
+})();
+</script>
+
 <header>
   <label class="btn">図面PDFを開く
     <input type="file" id="file" accept="application/pdf" hidden>
   </label>
   <button id="addBtn">＋ ピン追加</button>
   <button id="drawBtn">手書き</button>
-  <button id="ledgerBtn">台帳PDF</button>
+  <button id="ledgerBtn">台帳出力</button>
   <span class="spacer"></span>
-  <span class="ver">ver 4.0</span>
+  <span class="ver" id="ver">ver 5.0</span>
   <button id="zoomOut">－</button>
   <span id="zoomLabel">100%</span>
   <button id="zoomIn">＋</button>
@@ -189,19 +229,20 @@
 
 <div id="ledger" hidden>
   <div class="card">
-    <h2>台帳をPDFで出力</h2>
+    <h2>台帳を出力</h2>
     <div id="lgForm">
       <label class="field">工事名（台帳の上に入ります）
         <input type="text" id="lgTitle" placeholder="例：○○ビル改修工事">
       </label>
       <label class="check">
         <input type="checkbox" id="lgMap" checked>
-        最初のページに位置図（図面とピン）を付ける
+        位置図（図面とピン）を付ける
       </label>
       <p id="lgSummary"></p>
       <div class="actions">
         <button id="lgCancel">キャンセル</button>
-        <button id="lgMake" class="primary">作成する</button>
+        <button id="lgExcel" class="primary">Excelで作成</button>
+        <button id="lgMake" class="primary">PDFで作成</button>
       </div>
     </div>
     <div id="lgWork" hidden>
@@ -223,7 +264,11 @@
 <script>
 const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/';
 pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.js';
+// Excel作成の部品（大きいので、Excelを作るときに初めて読み込む）
+const EXCELJS_URL = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
+const APP_VERSION = '5.0';
 const DRAWING_ID = 'main';        // 今は図面1枚だけ。後のステップで複数対応にする
 const MAX_PIXELS = 12000000;      // iPadのメモリ制限対策（描画サイズの上限）
 const INK_MAX_PIXELS = 8000000;   // 写真の手書きキャンバスの上限
@@ -243,6 +288,11 @@ const $ = (id) => document.getElementById(id);
 const viewer = $('viewer');
 const stage = $('stage');
 
+// ホーム画面のアイコンから開いているかどうか
+const isStandalone = window.navigator.standalone === true
+  || !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+$('ver').textContent = 'ver ' + APP_VERSION + '（' + (isStandalone ? 'アプリ' : 'ブラウザ') + '）';
+
 let db = null;
 let page = null;        // 表示中のPDFページ
 let zoom = 1;
@@ -257,7 +307,7 @@ let editPhoto = null;   // 拡大表示中の写真
 let editUrl = null;
 let editZoom = 1;       // 写真の画面の倍率
 let lastPenAt = -Infinity;   // 最後にペンが画面に触れていた時刻
-let ledgerBlob = null;  // 作成した台帳PDF
+let ledgerBlob = null;  // 作成した台帳（PDFまたはExcel）
 let ledgerName = '';
 
 // 手書きの道具の状態（図面と写真で共通）
@@ -1025,9 +1075,74 @@ function closeEditor() {
   renderPhotos();                               // 右側の写真に手書きを反映
 }
 
+/* ---------- 台帳（PDFとExcelで共通の部分） ---------- */
+const LEDGER_FONT = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif';
+
+// 台帳に載せる順番に並べる（ピン番号順 → 写真の追加順）
+function buildLedgerItems() {
+  const items = [];
+  const sorted = pins.slice().sort((a, b) => a.no - b.no);
+  for (const pin of sorted) {
+    const mine = photos.filter((p) => p.pinId === pin.id).sort((a, b) => a.createdAt - b.createdAt);
+    if (!mine.length) {
+      items.push({ pin: pin, photo: null, index: 0, total: 0, first: true });   // 写真のないピンも載せる
+      continue;
+    }
+    mine.forEach((ph, i) => items.push({ pin: pin, photo: ph, index: i + 1, total: mine.length, first: i === 0 }));
+  }
+  return items;
+}
+
+// 番号欄と説明欄に入れる文章
+function ledgerNumText(item) {
+  return 'No.' + item.pin.no + (item.total > 1 ? '　（' + item.index + '/' + item.total + '枚目）' : '');
+}
+function ledgerBodyText(item) {
+  let text = item.photo ? (item.photo.comment || '') : '';
+  if (item.first && item.pin.memo) text += (text ? '\n\n' : '') + '【メモ】\n' + item.pin.memo;
+  return text;
+}
+
+// 図面・手書き・ピン番号を1枚の画像にする
+async function renderMapCanvas(maxW, maxH, pinR) {
+  const base = page.getViewport({ scale: 1 });
+  const vp = page.getViewport({ scale: Math.min(maxW / base.width, maxH / base.height) });
+  const tmp = document.createElement('canvas');
+  tmp.width = Math.max(1, Math.floor(vp.width));
+  tmp.height = Math.max(1, Math.floor(vp.height));
+  await page.render({ canvasContext: tmp.getContext('2d'), viewport: vp }).promise;
+
+  const canvas = document.createElement('canvas');
+  const w = tmp.width, h = tmp.height;
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(tmp, 0, 0);
+  tmp.width = 0;
+
+  for (const s of drawLayer.getStrokes()) drawStroke(ctx, s, w, h, 0);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const pin of pins.slice().sort((a, b) => a.no - b.no)) {
+    const cx = pin.x * w, cy = pin.y * h;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pinR, 0, Math.PI * 2);
+    ctx.fillStyle = '#dc2626';
+    ctx.fill();
+    ctx.lineWidth = Math.max(1, pinR * 0.15);
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold ' + Math.round(pinR * (pin.no > 99 ? 0.92 : 1.25)) + 'px ' + LEDGER_FONT;
+    ctx.fillText(String(pin.no), cx, cy + pinR * 0.06);
+  }
+  return canvas;
+}
+
 /* ---------- 台帳のPDF出力 ---------- */
 // 日本語を確実に出すため、各ページを画像として作ってPDFに貼る
-const LEDGER_FONT = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif';
 // 台帳のレイアウト（単位はmm）。A4縦に写真3枚、右側に説明欄
 const LG = {
   left: 20, right: 10, top: 10, bottom: 10,   // 余白（左は綴じ代として広め）
@@ -1128,21 +1243,6 @@ function drawLedgerHeader(ctx, pageW, pageH, heading, info) {
   ctx.textAlign = 'left';
 }
 
-// 台帳に載せる順番に並べる（ピン番号順 → 写真の追加順）
-function buildLedgerItems() {
-  const items = [];
-  const sorted = pins.slice().sort((a, b) => a.no - b.no);
-  for (const pin of sorted) {
-    const mine = photos.filter((p) => p.pinId === pin.id).sort((a, b) => a.createdAt - b.createdAt);
-    if (!mine.length) {
-      items.push({ pin: pin, photo: null, index: 0, total: 0, first: true });   // 写真のないピンも載せる
-      continue;
-    }
-    mine.forEach((ph, i) => items.push({ pin: pin, photo: ph, index: i + 1, total: mine.length, first: i === 0 }));
-  }
-  return items;
-}
-
 // 写真1段分（左に写真、右に説明欄）を描く
 async function drawLedgerRow(ctx, x, y, item) {
   const pw = mm(LG.photoW), iw = mm(LG.infoW), rh = mm(LG.rowH);
@@ -1180,9 +1280,8 @@ async function drawLedgerRow(ctx, x, y, item) {
 
   // 説明欄の上3段（番号・タイトル・撮影日時）
   const pin = item.pin;
-  const numText = 'No.' + pin.no + (item.total > 1 ? '　（' + item.index + '/' + item.total + '枚目）' : '');
   const fields = [
-    ['番号', numText, 8, 1],
+    ['番号', ledgerNumText(item), 8, 1],
     ['タイトル', pin.title || '', 13, 2],
     ['撮影日時', item.photo ? formatDate(item.photo.takenAt) : '－', 8, 1]
   ];
@@ -1213,11 +1312,9 @@ async function drawLedgerRow(ctx, x, y, item) {
   cy += stripH;
   lineYs.push(cy);
 
-  let text = item.photo ? (item.photo.comment || '') : '';
-  if (item.first && pin.memo) text += (text ? '\n\n' : '') + '【メモ】\n' + pin.memo;
   setFont(ctx, 3.4, false);
   const maxLines = Math.max(1, Math.floor((y + rh - cy - mm(3)) / lineH));
-  limitLines(wrapText(ctx, text, iw - pad * 2), maxLines)
+  limitLines(wrapText(ctx, ledgerBodyText(item), iw - pad * 2), maxLines)
     .forEach((s, i) => ctx.fillText(s, ix + pad, cy + mm(2) + i * lineH));
 
   // 罫線
@@ -1229,7 +1326,7 @@ async function drawLedgerRow(ctx, x, y, item) {
   for (const ly of lineYs) strokeLine(ctx, ix, ly, ix + iw, ly);
 }
 
-// 位置図のページ（図面・手書き・ピン番号）
+// 位置図のページ
 async function drawMapPage(info) {
   const base = page.getViewport({ scale: 1 });
   const landscape = base.width > base.height;         // 横長の図面は、用紙も横向きにする
@@ -1240,37 +1337,11 @@ async function drawMapPage(info) {
   const ax = mm(LG.left), ay = mm(LG.bodyTop);
   const aw = canvas.width - mm(LG.left) - mm(LG.right);
   const ah = canvas.height - ay - mm(LG.bottom) - mm(6);
-  const vp = page.getViewport({ scale: Math.min(aw / base.width, ah / base.height) });
-  const tmp = document.createElement('canvas');
-  tmp.width = Math.max(1, Math.floor(vp.width));
-  tmp.height = Math.max(1, Math.floor(vp.height));
-  await page.render({ canvasContext: tmp.getContext('2d'), viewport: vp }).promise;
-
-  const w = tmp.width, h = tmp.height;
+  const map = await renderMapCanvas(aw, ah, mm(2.4));
+  const w = map.width, h = map.height;
   const dx = ax + Math.round((aw - w) / 2), dy = ay + Math.round((ah - h) / 2);
-  ctx.drawImage(tmp, dx, dy);
-  tmp.width = 0;
-
-  ctx.save();
-  ctx.translate(dx, dy);
-  for (const s of drawLayer.getStrokes()) drawStroke(ctx, s, w, h, 0);
-  const r = mm(2.4);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  for (const pin of pins.slice().sort((a, b) => a.no - b.no)) {
-    const cx = pin.x * w, cy = pin.y * h;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = '#dc2626';
-    ctx.fill();
-    ctx.lineWidth = Math.max(1, mm(0.35));
-    ctx.strokeStyle = '#fff';
-    ctx.stroke();
-    ctx.fillStyle = '#fff';
-    setFont(ctx, pin.no > 99 ? 2.2 : 3, true);
-    ctx.fillText(String(pin.no), cx, cy + mm(0.15));
-  }
-  ctx.restore();
+  ctx.drawImage(map, dx, dy);
+  map.width = 0;
 
   ctx.strokeStyle = '#111';
   ctx.lineWidth = Math.max(1, mm(0.25));
@@ -1278,6 +1349,215 @@ async function drawMapPage(info) {
   return { canvas: canvas, landscape: landscape };
 }
 
+async function buildPdf(info, items, withMap, say) {
+  let doc = null;
+  const addPage = (canvas, landscape) => {
+    const o = landscape ? 'landscape' : 'portrait';
+    if (!doc) doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: o });
+    else doc.addPage('a4', o);
+    const data = canvas.toDataURL('image/jpeg', 0.9);
+    doc.addImage(data, 'JPEG', 0, 0, landscape ? 297 : 210, landscape ? 210 : 297, undefined, 'FAST');
+    canvas.width = 0;
+  };
+  const progress = () => say('作成中… ' + info.pageNo + ' / ' + info.pageCount + ' ページ');
+
+  if (withMap) {
+    info.pageNo++;
+    await progress();
+    const map = await drawMapPage(info);
+    addPage(map.canvas, map.landscape);
+  }
+  for (let i = 0; i < items.length; i += 3) {
+    info.pageNo++;
+    await progress();
+    const canvas = newPageCanvas(false);
+    const ctx = canvas.getContext('2d');
+    drawLedgerHeader(ctx, canvas.width, canvas.height, '写真台帳', info);
+    for (let j = 0; j < 3 && i + j < items.length; j++) {
+      const y = mm(LG.bodyTop + j * (LG.rowH + LG.rowGap));
+      await drawLedgerRow(ctx, mm(LG.left), y, items[i + j]);
+    }
+    addPage(canvas, false);
+  }
+  return doc.output('blob');
+}
+
+/* ---------- 台帳のExcel出力 ---------- */
+// Excelのレイアウト。A4縦に写真3枚、右側に説明欄
+const XL = {
+  colW: [56, 10, 26],              // 列の幅（写真・項目名・内容）
+  headH: 22, gapH: 6,              // 見出しの行と、すき間の行の高さ
+  rowH: [22, 36, 22, 18, 126],     // 1段の中の行の高さ（番号・タイトル・撮影日時・「説明」・説明の本文）
+  imgW: 384, imgH: 291             // 写真の表示サイズ（px）。写真のセルより少し小さくする
+};
+const XL_MARGINS = { left: 0.6, right: 0.3, top: 0.4, bottom: 0.45, header: 0.2, footer: 0.2 };
+const XL_THIN = { style: 'thin', color: { argb: 'FF111111' } };
+const XL_BORDER = { top: XL_THIN, left: XL_THIN, bottom: XL_THIN, right: XL_THIN };
+const XL_GRAY = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE5E7EB' } };
+function xlFont(size, bold, color) {
+  const f = { name: 'Yu Gothic', size: size, bold: !!bold };
+  if (color) f.color = { argb: color };
+  return f;
+}
+
+function loadScript(url) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = url;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('部品を読み込めませんでした。ネット接続を確認してください。'));
+    document.head.appendChild(s);
+  });
+}
+
+// 写真と手書きを、Excelのセルに合う形の画像にする
+async function excelPhotoData(photo) {
+  const f = await tx('photoFiles', 'readonly', (s) => s.get(photo.id));
+  if (!f) return null;
+  const rec = await tx('inks', 'readonly', (s) => s.get('photo:' + photo.id));
+  const src = await composePhoto(f, rec ? rec.strokes : [], PHOTO_MAX);
+  const canvas = document.createElement('canvas');
+  canvas.width = XL.imgW * 3;
+  canvas.height = XL.imgH * 3;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const k = Math.min(canvas.width / src.width, canvas.height / src.height);
+  const w = Math.round(src.width * k), h = Math.round(src.height * k);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, Math.round((canvas.width - w) / 2), Math.round((canvas.height - h) / 2), w, h);
+  src.width = 0;
+  const data = canvas.toDataURL('image/jpeg', 0.85);
+  canvas.width = 0;
+  return data;
+}
+
+// 写真1段分（5行）を作る。r は一番上の行番号
+async function excelRow(wb, ws, r, item) {
+  XL.rowH.forEach((h, k) => { ws.getRow(r + k).height = h; });
+  ws.mergeCells(r, 1, r + 4, 1);          // 写真のセル
+  ws.mergeCells(r + 3, 2, r + 3, 3);      // 「説明」の見出し
+  ws.mergeCells(r + 4, 2, r + 4, 3);      // 説明の本文
+  for (let k = 0; k < 5; k++) {
+    for (let c = 1; c <= 3; c++) {
+      const cell = ws.getCell(r + k, c);
+      cell.border = XL_BORDER;
+      cell.font = xlFont(10);
+      cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+    }
+  }
+  const label = (row, text) => {
+    const c = ws.getCell(row, 2);
+    c.value = text;
+    c.fill = XL_GRAY;
+    c.font = xlFont(9);
+  };
+  label(r, '番号');
+  label(r + 1, 'タイトル');
+  label(r + 2, '撮影日時');
+  label(r + 3, '説明');
+  ws.getCell(r, 3).value = ledgerNumText(item);
+  ws.getCell(r + 1, 3).value = item.pin.title || '';
+  ws.getCell(r + 2, 3).value = item.photo ? formatDate(item.photo.takenAt) : '－';
+  const body = ws.getCell(r + 4, 2);
+  body.value = ledgerBodyText(item);
+  body.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
+
+  const data = item.photo ? await excelPhotoData(item.photo) : null;
+  if (data) {
+    const id = wb.addImage({ base64: data, extension: 'jpeg' });
+    ws.addImage(id, {
+      tl: { col: 0.03, row: r - 1 + 0.08 },           // セルの左上から少しだけ内側に置く
+      ext: { width: XL.imgW, height: XL.imgH }
+    });
+  } else {
+    const c = ws.getCell(r, 1);
+    c.value = '写真なし';
+    c.font = xlFont(11, false, 'FF6B7280');
+    c.alignment = { vertical: 'middle', horizontal: 'center' };
+  }
+}
+
+async function buildExcel(info, items, withMap, say) {
+  const wb = new window.ExcelJS.Workbook();
+  wb.created = new Date();
+  const headText = (name) => name + (info.title ? '　　工事名：' + info.title : '');
+
+  // 位置図のシート
+  if (withMap) {
+    await say('作成中… 位置図');
+    const base = page.getViewport({ scale: 1 });
+    const landscape = base.width > base.height;
+    const ws = wb.addWorksheet('位置図', {
+      pageSetup: {
+        paperSize: 9, orientation: landscape ? 'landscape' : 'portrait',
+        fitToPage: true, fitToWidth: 1, fitToHeight: 1, margins: XL_MARGINS
+      },
+      views: [{ showGridLines: false }]
+    });
+    ws.getRow(1).height = XL.headH;
+    const c = ws.getCell(1, 1);
+    c.value = headText('位置図') + '　　作成日：' + info.date;
+    c.font = xlFont(12, true);
+    c.alignment = { vertical: 'middle' };
+    const boxW = landscape ? 960 : 640, boxH = landscape ? 580 : 860;   // 表示サイズの上限（px）
+    const map = await renderMapCanvas(boxW * 2.5, boxH * 2.5, 22);
+    const k = Math.min(boxW / map.width, boxH / map.height);
+    const id = wb.addImage({ base64: map.toDataURL('image/jpeg', 0.92), extension: 'jpeg' });
+    ws.addImage(id, {
+      tl: { col: 0, row: 2 },
+      ext: { width: Math.round(map.width * k), height: Math.round(map.height * k) }
+    });
+    map.width = 0;
+  }
+
+  // 写真台帳のシート（1ページ = 見出し + 写真3段）
+  if (items.length) {
+    const ws = wb.addWorksheet('写真台帳', {
+      pageSetup: { paperSize: 9, orientation: 'portrait', margins: XL_MARGINS },
+      headerFooter: { oddFooter: '&C&P / &N' },
+      views: [{ showGridLines: false }]
+    });
+    ws.columns = XL.colW.map((w) => ({ width: w }));
+    let r = 1;
+    for (let i = 0; i < items.length; i += 3) {
+      // 見出しの行
+      ws.getRow(r).height = XL.headH;
+      ws.mergeCells(r, 1, r, 2);
+      const h = ws.getCell(r, 1);
+      h.value = headText('写真台帳');
+      h.font = xlFont(12, true);
+      h.alignment = { vertical: 'middle', horizontal: 'left', shrinkToFit: true };
+      const d = ws.getCell(r, 3);
+      d.value = '作成日：' + info.date;
+      d.font = xlFont(9);
+      d.alignment = { vertical: 'middle', horizontal: 'right' };
+      for (let c = 1; c <= 3; c++) {
+        ws.getCell(r, c).border = { bottom: { style: 'medium', color: { argb: 'FF111111' } } };
+      }
+      ws.getRow(r + 1).height = XL.gapH;
+      r += 2;
+
+      for (let j = 0; j < 3 && i + j < items.length; j++) {
+        await say('作成中… ' + (i + j + 1) + ' / ' + items.length + ' 枚');
+        await excelRow(wb, ws, r, items[i + j]);
+        ws.getRow(r + 5).height = XL.gapH;
+        r += 6;
+      }
+      // 3段ごとに改ページ
+      if (i + 3 < items.length) {
+        const last = ws.getRow(r - 1);
+        if (typeof last.addPageBreak === 'function') last.addPageBreak();
+      }
+    }
+  }
+
+  await say('ファイルにまとめています…');
+  const buf = await wb.xlsx.writeBuffer();
+  return new Blob([buf], { type: XLSX_TYPE });
+}
+
+/* ---------- 台帳出力の画面 ---------- */
 function showLedgerState(state) {
   $('lgForm').hidden = state !== 'form';
   $('lgWork').hidden = state !== 'work';
@@ -1298,11 +1578,7 @@ function closeLedger() {
   ledgerBlob = null;
 }
 
-async function makeLedger() {
-  if (!window.jspdf) {
-    alert('PDF作成の部品を読み込めませんでした。ネット接続を確認して、アプリを開き直してください。');
-    return;
-  }
+async function makeLedger(kind) {
   const title = $('lgTitle').value.trim();
   try { localStorage.setItem('genba-ledger-title', title); } catch (err) {}
   const withMap = $('lgMap').checked;
@@ -1311,7 +1587,10 @@ async function makeLedger() {
   if (!pageCount) { alert('出力する内容がありません。ピンを追加してください。'); return; }
 
   showLedgerState('work');
-  const pause = () => new Promise((resolve) => setTimeout(resolve, 30));   // 画面の表示を更新する間
+  const say = async (text) => {
+    $('lgProgress').textContent = text;
+    await new Promise((resolve) => setTimeout(resolve, 30));   // 画面の表示を更新する間
+  };
   const now = new Date();
   const info = {
     title: title,
@@ -1321,52 +1600,37 @@ async function makeLedger() {
   };
 
   try {
-    let doc = null;
-    const addPage = (canvas, landscape) => {
-      const o = landscape ? 'landscape' : 'portrait';
-      if (!doc) doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: o });
-      else doc.addPage('a4', o);
-      const data = canvas.toDataURL('image/jpeg', 0.9);
-      doc.addImage(data, 'JPEG', 0, 0, landscape ? 297 : 210, landscape ? 210 : 297, undefined, 'FAST');
-      canvas.width = 0;
-    };
-    const progress = async () => {
-      $('lgProgress').textContent = '作成中… ' + info.pageNo + ' / ' + pageCount + ' ページ';
-      await pause();
-    };
-
-    if (withMap) {
-      info.pageNo++;
-      await progress();
-      const map = await drawMapPage(info);
-      addPage(map.canvas, map.landscape);
-    }
-
-    for (let i = 0; i < items.length; i += 3) {
-      info.pageNo++;
-      await progress();
-      const canvas = newPageCanvas(false);
-      const ctx = canvas.getContext('2d');
-      drawLedgerHeader(ctx, canvas.width, canvas.height, '写真台帳', info);
-      for (let j = 0; j < 3 && i + j < items.length; j++) {
-        const y = mm(LG.bodyTop + j * (LG.rowH + LG.rowGap));
-        await drawLedgerRow(ctx, mm(LG.left), y, items[i + j]);
+    let blob, ext, result;
+    if (kind === 'excel') {
+      if (!window.ExcelJS) {
+        await say('Excel作成の部品を読み込んでいます…');
+        await loadScript(EXCELJS_URL);
       }
-      addPage(canvas, false);
+      if (!window.ExcelJS) throw new Error('Excel作成の部品を読み込めませんでした。');
+      blob = await buildExcel(info, items, withMap, say);
+      ext = '.xlsx';
+      result = '台帳（Excel）ができました。';
+    } else {
+      if (!window.jspdf) throw new Error('PDF作成の部品を読み込めませんでした。ネット接続を確認して、アプリを開き直してください。');
+      blob = await buildPdf(info, items, withMap, say);
+      ext = '.pdf';
+      result = '台帳（PDF・全' + pageCount + 'ページ）ができました。';
     }
 
-    ledgerBlob = doc.output('blob');
+    ledgerBlob = blob;
     const safe = title.replace(/[\\\/:*?"<>|]/g, '_');
     const ymd = String(now.getFullYear()) + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0');
-    ledgerName = '写真台帳_' + (safe ? safe + '_' : '') + ymd + '.pdf';
+    ledgerName = '写真台帳_' + (safe ? safe + '_' : '') + ymd + ext;
 
-    $('lgResult').textContent = '台帳ができました（全' + pageCount + 'ページ）。保存方法を選んでください。';
+    $('lgResult').textContent = result + '保存方法を選んでください。';
     let canShare = false;
     try {
-      const file = new File([ledgerBlob], ledgerName, { type: 'application/pdf' });
+      const file = new File([ledgerBlob], ledgerName, { type: ledgerBlob.type });
       canShare = !!(navigator.canShare && navigator.canShare({ files: [file] }));
     } catch (err) {}
     $('lgShare').hidden = !canShare;
+    // ホーム画面アプリではダウンロードがうまく動かないことがあるので、共有だけにする
+    $('lgDownload').hidden = isStandalone && canShare;
     showLedgerState('done');
   } catch (err) {
     console.error(err);
@@ -1378,7 +1642,8 @@ async function makeLedger() {
 $('ledgerBtn').addEventListener('click', openLedger);
 $('lgCancel').addEventListener('click', closeLedger);
 $('lgClose').addEventListener('click', closeLedger);
-$('lgMake').addEventListener('click', makeLedger);
+$('lgMake').addEventListener('click', () => makeLedger('pdf'));
+$('lgExcel').addEventListener('click', () => makeLedger('excel'));
 
 $('lgDownload').addEventListener('click', () => {
   if (!ledgerBlob) return;
@@ -1395,12 +1660,13 @@ $('lgDownload').addEventListener('click', () => {
 $('lgShare').addEventListener('click', async () => {
   if (!ledgerBlob) return;
   try {
-    const file = new File([ledgerBlob], ledgerName, { type: 'application/pdf' });
+    const file = new File([ledgerBlob], ledgerName, { type: ledgerBlob.type });
     await navigator.share({ files: [file] });
   } catch (err) {
     if (err.name !== 'AbortError') {            // 自分でキャンセルした場合は何もしない
       console.error(err);
       alert('共有できませんでした。「ダウンロード」を試してください。');
+      $('lgDownload').hidden = false;
     }
   }
 });
@@ -1420,101 +1686,7 @@ $('file').addEventListener('change', async (e) => {
     await showPdf(buffer);
   } catch (err) {
     console.error(err);
-    alert('PDFを開けませんでした。');
+    alert('PDFを開けませんでした：' + err.message);
     return;
   }
-  await tx('drawings', 'readwrite', (s) => s.put({ id: DRAWING_ID, name: file.name, data: buffer }));
-  await tx('pins', 'readwrite', (s) => s.clear());
-  await tx('photos', 'readwrite', (s) => s.clear());
-  await tx('photoFiles', 'readwrite', (s) => s.clear());
-  await tx('inks', 'readwrite', (s) => s.clear());
-  pins = [];
-  photos = [];
-  drawLayer.setStrokes([]);
-  select(null, false);
-});
-
-$('addBtn').addEventListener('click', () => {
-  if (!page) { alert('先に図面PDFを開いてください。'); return; }
-  if (drawMode) setDrawMode(false);
-  setAdding(!adding);
-});
-
-$('drawBtn').addEventListener('click', () => {
-  if (!page) { alert('先に図面PDFを開いてください。'); return; }
-  setDrawMode(!drawMode);
-});
-
-stage.addEventListener('click', async (e) => {
-  if (!adding) return;
-  const r = stage.getBoundingClientRect();
-  const pin = {
-    id: newId(),
-    drawingId: DRAWING_ID,
-    no: pins.reduce((max, p) => Math.max(max, p.no), 0) + 1,
-    x: (e.clientX - r.left) / r.width,      // 図面上の位置を0〜1で保存
-    y: (e.clientY - r.top) / r.height,
-    title: '',
-    memo: '',
-    createdAt: Date.now()
-  };
-  pins.push(pin);
-  await tx('pins', 'readwrite', (s) => s.put(pin));
-  setAdding(false);
-  select(pin.id, false);
-});
-
-$('dTitle').addEventListener('input', () => updateSelected({ title: $('dTitle').value }));
-$('dMemo').addEventListener('input', () => updateSelected({ memo: $('dMemo').value }));
-
-$('dDelete').addEventListener('click', async () => {
-  const pin = pins.find((p) => p.id === selectedId);
-  if (!pin) return;
-  const mine = photos.filter((p) => p.pinId === pin.id);
-  const msg = 'ピン ' + pin.no + ' を削除しますか？' + (mine.length ? '\n写真' + mine.length + '枚も一緒に削除されます。' : '');
-  if (!confirm(msg)) return;
-  await deletePhotos(mine);
-  pins = pins.filter((p) => p.id !== pin.id);
-  await tx('pins', 'readwrite', (s) => s.delete(pin.id));
-  select(null, false);
-});
-
-for (const id of ['camera', 'library']) {
-  $(id).addEventListener('change', (e) => {
-    const files = Array.from(e.target.files);
-    e.target.value = '';
-    addPhotos(files);
-  });
-}
-
-$('zoomIn').addEventListener('click', () => setZoom(zoom * 1.5));
-$('zoomOut').addEventListener('click', () => setZoom(zoom / 1.5));
-
-let resizeTimer = null;
-window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { renderPage(); renderEditor(); }, 200);
-});
-
-/* ---------- 起動 ---------- */
-(async () => {
-  try {
-    try { $('lgTitle').value = localStorage.getItem('genba-ledger-title') || ''; } catch (err) {}
-    db = await openDB();
-    // データが自動で消されにくくなるようブラウザに依頼する（対応ブラウザのみ）
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-    pins = await tx('pins', 'readonly', (s) => s.getAll());
-    photos = await tx('photos', 'readonly', (s) => s.getAll());
-    const rec = await tx('inks', 'readonly', (s) => s.get('drawing:' + DRAWING_ID));
-    drawLayer.setStrokes(rec ? rec.strokes : []);
-    const drawing = await tx('drawings', 'readonly', (s) => s.get(DRAWING_ID));
-    if (drawing) await showPdf(drawing.data);
-    select(null, false);
-  } catch (err) {
-    console.error(err);
-    alert('起動時にエラーが発生しました：' + err.message);
-  }
-})();
-</script>
-</body>
-</html>
+  await tx('
