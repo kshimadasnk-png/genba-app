@@ -2,12 +2,15 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="写真台帳">
 <title>現場写真台帳</title>
 <style>
+  /* --sat = 画面上部の「時刻などの帯」の高さ */
+  :root { --sat: max(env(safe-area-inset-top, 0px), var(--sat-min, 0px)); }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; }
@@ -20,6 +23,7 @@
   header {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     padding: 8px; background: #1f2937; color: #fff;
+    padding-top: calc(8px + var(--sat));
   }
   .spacer { flex: 1; }
   .ver { font-size: 12px; opacity: .6; }
@@ -39,6 +43,24 @@
     max-height: 40%; overflow: auto; padding: 8px 12px;
     background: #b91c1c; color: #fff; font-size: 14px;
   }
+
+  /* 図面のタブ */
+  .tabs {
+    display: flex; align-items: flex-end; gap: 8px;
+    padding: 6px 8px 0; background: #111827;
+  }
+  #tabList {
+    flex: 1; min-width: 0; display: flex; gap: 4px;
+    overflow-x: auto; -webkit-overflow-scrolling: touch;
+  }
+  .tabs .tab {
+    flex: none; max-width: 220px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 15px; padding: 8px 14px; border-radius: 8px 8px 0 0;
+    background: #4b5563; color: #fff;
+  }
+  .tabs .tab.on { background: #f9fafb; color: #111; font-weight: bold; }
+  .tabs .tools { display: flex; gap: 6px; padding-bottom: 6px; }
 
   /* 手書きの道具バー */
   .inkbar {
@@ -109,6 +131,7 @@
   #editor {
     position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 10;
     display: flex; flex-direction: column; background: #111;
+    padding-top: var(--sat);
   }
   #editBody {
     flex: 1; min-height: 0; overflow: auto;
@@ -174,23 +197,30 @@
 </script>
 
 <header>
-  <label class="btn">図面PDFを開く
-    <input type="file" id="file" accept="application/pdf" hidden>
+  <label class="btn">＋ 図面を追加
+    <input type="file" id="file" accept="application/pdf,.pdf" multiple hidden>
   </label>
   <button id="addBtn">＋ ピン追加</button>
   <button id="drawBtn">手書き</button>
   <button id="ledgerBtn">台帳出力</button>
   <span class="spacer"></span>
-  <span class="ver" id="ver">ver 5.0</span>
+  <span class="ver" id="ver">ver 6.0</span>
   <button id="zoomOut">－</button>
   <span id="zoomLabel">100%</span>
   <button id="zoomIn">＋</button>
 </header>
+<div class="tabs" id="tabs" hidden>
+  <div id="tabList"></div>
+  <div class="tools">
+    <button id="tabRename" class="small">名前変更</button>
+    <button id="tabDelete" class="small danger">図面を削除</button>
+  </div>
+</div>
 <div class="inkbar" id="drawBar" hidden></div>
 
 <main>
   <div id="viewer">
-    <div id="empty">「図面PDFを開く」から平面図のPDFを選んでください</div>
+    <div id="empty">「＋ 図面を追加」から平面図のPDFを選んでください（複数選べます）</div>
     <div id="stage" hidden><canvas id="ink"></canvas></div>
   </div>
   <aside>
@@ -238,6 +268,10 @@
         <input type="checkbox" id="lgMap" checked>
         位置図（図面とピン）を付ける
       </label>
+      <label class="check">
+        <input type="checkbox" id="lgOnly">
+        表示中の図面だけ出力する
+      </label>
       <p id="lgSummary"></p>
       <div class="actions">
         <button id="lgCancel">キャンセル</button>
@@ -268,8 +302,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.js';
 const EXCELJS_URL = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-const APP_VERSION = '5.0';
-const DRAWING_ID = 'main';        // 今は図面1枚だけ。後のステップで複数対応にする
+const APP_VERSION = '6.0';
+const STATUS_BAR_MIN = 24;        // ホーム画面アプリで、上の時刻の帯のために空ける高さの最低値（px）
 const MAX_PIXELS = 12000000;      // iPadのメモリ制限対策（描画サイズの上限）
 const INK_MAX_PIXELS = 8000000;   // 写真の手書きキャンバスの上限
 const PIN_SIZE = 32;              // ピンの基本の大きさ（px）
@@ -292,11 +326,20 @@ const stage = $('stage');
 const isStandalone = window.navigator.standalone === true
   || !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
 $('ver').textContent = 'ver ' + APP_VERSION + '（' + (isStandalone ? 'アプリ' : 'ブラウザ') + '）';
+if (window.navigator.standalone === true) {
+  // iPadのホーム画面アプリでは、時刻の帯にメニューが重ならないよう上を空ける
+  document.documentElement.style.setProperty('--sat-min', STATUS_BAR_MIN + 'px');
+}
 
 let db = null;
+let drawings = [];      // 図面の一覧（タブの順）
+let currentId = null;   // 表示中の図面
+let pdfDoc = null;      // 表示中の図面のPDF
+let pdfDocKey = null;
 let page = null;        // 表示中のPDFページ
+let showSeq = 0;
 let zoom = 1;
-let pins = [];
+let pins = [];          // すべての図面のピン
 let photos = [];        // 写真の情報（コメントなど）。画像本体は別に保存
 let selectedId = null;
 let adding = false;
@@ -317,13 +360,20 @@ function newId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2);
 }
 
+const curDrawing = () => drawings.find((d) => d.id === currentId) || null;
+const drawingName = (d) => String((d && d.name) || '図面').replace(/\.pdf$/i, '');
+const pinsOf = (drawingId) => pins.filter((p) => p.drawingId === drawingId).sort((a, b) => a.no - b.no);
+function sortDrawings() {
+  drawings.sort((a, b) => ((a.order || 0) - (b.order || 0)) || ((a.createdAt || 0) - (b.createdAt || 0)));
+}
+
 /* ---------- データ保存（IndexedDB） ---------- */
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open('genba-app', 3);
+    const req = indexedDB.open('genba-app', 4);
     req.onupgradeneeded = () => {
       const d = req.result;
-      for (const name of ['drawings', 'pins', 'photos', 'photoFiles', 'inks']) {
+      for (const name of ['drawings', 'pdfFiles', 'pins', 'photos', 'photoFiles', 'inks']) {
         if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, { keyPath: 'id' });
       }
     };
@@ -339,7 +389,7 @@ function tx(store, mode, fn) {
   return new Promise((resolve, reject) => {
     const t = db.transaction(store, mode);
     const req = fn(t.objectStore(store));
-    t.oncomplete = () => resolve(req.result);
+    t.oncomplete = () => resolve(req ? req.result : undefined);
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error);
   });
@@ -533,8 +583,8 @@ function createInkLayer(canvas, opts) {
 const canInk = (e) => e.pointerType !== 'touch' || ink.finger;
 
 const drawLayer = createInkLayer($('ink'), {
-  canDraw: (e) => drawMode && canInk(e),
-  onChange: (strokes) => saveInk('drawing:' + DRAWING_ID, strokes)
+  canDraw: (e) => drawMode && !!currentId && canInk(e),
+  onChange: (strokes) => { if (currentId) saveInk('drawing:' + currentId, strokes); }
 });
 const photoLayer = createInkLayer($('editInk'), {
   canDraw: canInk,
@@ -634,21 +684,197 @@ function setDrawMode(on) {
   stage.classList.toggle('drawing', on);
 }
 
-/* ---------- 図面の表示 ---------- */
-async function showPdf(buffer) {
-  const pdf = await pdfjsLib.getDocument({
+/* ---------- 図面（複数枚・タブ切り替え） ---------- */
+function openPdf(buffer) {
+  return pdfjsLib.getDocument({
     data: buffer.slice(0),                      // コピーを渡す（元データを保存用に残すため）
     cMapUrl: PDFJS + 'cmaps/',                  // 日本語フォント対策
     cMapPacked: true,
     standardFontDataUrl: PDFJS + 'standard_fonts/'
   }).promise;
-  page = await pdf.getPage(1);                  // 今は1ページ目のみ
-  zoom = 1;
-  $('empty').hidden = true;
-  stage.hidden = false;
-  await renderPage();
 }
 
+// 同じPDFファイルから作った図面は、同じキーになる
+const drawingKey = (d) => d.fileId || ('own:' + d.id);
+
+async function getPdfData(d) {
+  if (!d.fileId) {
+    if (!d.data) throw new Error('図面のデータが見つかりません');
+    return d.data;                              // 以前のバージョンで保存した図面
+  }
+  const f = await tx('pdfFiles', 'readonly', (s) => s.get(d.fileId));
+  if (!f) throw new Error('図面のファイルが見つかりません');
+  return f.data;
+}
+
+function removePdfCanvas() {
+  const old = stage.querySelector('canvas.pdf');
+  if (old) { old.width = 0; old.remove(); }
+}
+
+// 図面が1枚もないときの表示
+function showNoDrawing() {
+  ++showSeq;
+  ++renderSeq;
+  if (pdfDoc) { pdfDoc.destroy(); pdfDoc = null; pdfDocKey = null; }
+  page = null;
+  currentId = null;
+  setDrawMode(false);
+  setAdding(false);
+  drawLayer.setStrokes([]);
+  removePdfCanvas();
+  stage.hidden = true;
+  $('empty').hidden = false;
+  renderTabs();
+  select(null, false);
+}
+
+// 図面を切り替えて表示する
+async function showDrawing(id) {
+  const seq = ++showSeq;
+  const d = drawings.find((x) => x.id === id);
+  if (!d) { showNoDrawing(); return; }
+  try {
+    const key = drawingKey(d);
+    const reuse = !!pdfDoc && pdfDocKey === key;      // 同じPDFの別ページなら、開いたまま使う
+    const pdf = reuse ? pdfDoc : await openPdf(await getPdfData(d));
+    let pg, rec;
+    try {
+      pg = await pdf.getPage(d.pageNo || 1);
+      rec = await tx('inks', 'readonly', (s) => s.get('drawing:' + d.id));
+    } catch (err) {
+      if (!reuse) pdf.destroy();
+      throw err;
+    }
+    if (seq !== showSeq) {                            // 読み込み中に別のタブが選ばれた
+      if (!reuse) pdf.destroy();
+      return;
+    }
+    if (!reuse && pdfDoc) pdfDoc.destroy();
+    pdfDoc = pdf;
+    pdfDocKey = key;
+    page = pg;
+    currentId = d.id;
+    selectedId = null;
+    zoom = 1;
+    setAdding(false);
+    drawLayer.setStrokes(rec ? rec.strokes : []);
+    removePdfCanvas();
+    $('empty').hidden = true;
+    stage.hidden = false;
+    try { localStorage.setItem('genba-current', d.id); } catch (err) {}
+    renderTabs();
+    select(null, false);
+    viewer.scrollLeft = 0;
+    viewer.scrollTop = 0;
+    await renderPage();
+  } catch (err) {
+    if (seq !== showSeq) return;
+    console.error(err);
+    alert('図面を開けませんでした：' + (err && err.message ? err.message : err));
+  }
+}
+
+function renderTabs() {
+  const list = $('tabList');
+  $('tabs').hidden = !drawings.length;
+  list.innerHTML = '';
+  for (const d of drawings) {
+    const el = document.createElement('button');
+    el.className = 'tab' + (d.id === currentId ? ' on' : '');
+    el.textContent = drawingName(d);
+    el.addEventListener('click', () => {
+      if (d.id !== currentId && !drawLayer.isDrawing()) showDrawing(d.id);
+    });
+    list.appendChild(el);
+  }
+  const act = list.querySelector('.tab.on');
+  if (act) act.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+// PDFファイルを図面として追加する（複数ページのPDFは、1ページ = 1タブ）
+async function addDrawingFiles(files) {
+  let first = null;
+  const errors = [];
+  let order = drawings.reduce((m, d) => Math.max(m, d.order || 0), 0);
+  for (const file of files) {
+    try {
+      const buffer = await file.arrayBuffer();
+      const pdf = await openPdf(buffer);
+      const total = pdf.numPages;
+      pdf.destroy();
+      let count = total;
+      if (total > 1 && !confirm('「' + file.name + '」は ' + total + ' ページあります。\n\nOK：全ページを取り込む（1ページ＝1タブ）\nキャンセル：1ページ目だけ取り込む')) {
+        count = 1;
+      }
+      const fileId = newId();
+      await tx('pdfFiles', 'readwrite', (s) => s.put({ id: fileId, name: file.name, data: buffer }));
+      const baseName = file.name.replace(/\.pdf$/i, '') || '図面';
+      for (let p = 1; p <= count; p++) {
+        const d = {
+          id: newId(),
+          fileId: fileId,
+          pageNo: p,
+          name: count > 1 ? baseName + '（' + p + '）' : baseName,
+          order: ++order,
+          createdAt: Date.now()
+        };
+        await tx('drawings', 'readwrite', (s) => s.put(d));
+        drawings.push(d);
+        if (!first) first = d;
+      }
+    } catch (err) {
+      console.error(err);
+      errors.push(file.name + '：' + (err && err.message ? err.message : err));
+    }
+  }
+  sortDrawings();
+  renderTabs();
+  if (first) await showDrawing(first.id);
+  if (errors.length) alert('次のPDFを開けませんでした。\n' + errors.join('\n'));
+}
+
+$('tabRename').addEventListener('click', async () => {
+  const d = curDrawing();
+  if (!d) return;
+  const input = prompt('図面の名前を入力してください', drawingName(d));
+  if (input === null) return;
+  const name = input.trim();
+  if (!name) return;
+  d.name = name;
+  await tx('drawings', 'readwrite', (s) => s.put(d));
+  renderTabs();
+});
+
+$('tabDelete').addEventListener('click', async () => {
+  const d = curDrawing();
+  if (!d) return;
+  const dPins = pins.filter((p) => p.drawingId === d.id);
+  const pinIds = new Set(dPins.map((p) => p.id));
+  const dPhotos = photos.filter((p) => pinIds.has(p.pinId));
+  let msg = '図面「' + drawingName(d) + '」を削除しますか？\nこの図面への手書きも消えます。';
+  if (dPins.length) {
+    msg += '\nピン' + dPins.length + '件' + (dPhotos.length ? 'と写真' + dPhotos.length + '枚' : '') + 'も一緒に削除されます。';
+  }
+  if (!confirm(msg)) return;
+
+  await deletePhotos(dPhotos);
+  await tx('pins', 'readwrite', (s) => { dPins.forEach((p) => s.delete(p.id)); });
+  pins = pins.filter((p) => p.drawingId !== d.id);
+  await tx('inks', 'readwrite', (s) => s.delete('drawing:' + d.id));
+  await tx('drawings', 'readwrite', (s) => s.delete(d.id));
+  const idx = drawings.indexOf(d);
+  drawings = drawings.filter((x) => x.id !== d.id);
+  // 同じPDFを使う図面が残っていなければ、PDFファイルも消す
+  if (d.fileId && !drawings.some((x) => x.fileId === d.fileId)) {
+    await tx('pdfFiles', 'readwrite', (s) => s.delete(d.fileId));
+  }
+  const next = drawings[Math.min(Math.max(idx, 0), drawings.length - 1)];
+  if (next) await showDrawing(next.id);
+  else showNoDrawing();
+});
+
+/* ---------- 図面の表示 ---------- */
 // 図面の表示サイズだけを変える（ピンチ操作中はこれだけ行う）
 function layoutStage() {
   const base = page.getViewport({ scale: 1 });
@@ -666,22 +892,28 @@ function layoutStage() {
 // 図面を今の倍率できれいに描き直す
 async function renderPage() {
   if (!page) return;
+  const pg = page;
   const seq = ++renderSeq;
   const { base, cssScale } = layoutStage();
 
   let scale = cssScale * (window.devicePixelRatio || 1);
   scale = Math.min(scale, Math.sqrt(MAX_PIXELS / (base.width * base.height)));
-  const vp = page.getViewport({ scale: scale });
+  const vp = pg.getViewport({ scale: scale });
 
   const canvas = document.createElement('canvas');
   canvas.className = 'pdf';
   canvas.width = Math.floor(vp.width);
   canvas.height = Math.floor(vp.height);
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  try {
+    await pg.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  } catch (err) {
+    canvas.width = 0;
+    if (seq !== renderSeq || pg !== page) return;       // 図面を切り替えた後の古い描画は無視
+    throw err;
+  }
 
-  if (seq !== renderSeq) { canvas.width = 0; return; }  // 古い描画は捨てる
-  const old = stage.querySelector('canvas.pdf');
-  if (old) { old.width = 0; old.remove(); }
+  if (seq !== renderSeq || pg !== page) { canvas.width = 0; return; }  // 古い描画は捨てる
+  removePdfCanvas();
   stage.prepend(canvas);
   drawLayer.resize(canvas.width, canvas.height);        // 手書きも同じ解像度で描き直す
 }
@@ -767,7 +999,7 @@ createNav(viewer, stage, {
   canNav: (e) => !!page && isNavPointer(e) && !drawLayer.isDrawing(),
   isBusy: () => drawLayer.isDrawing(),
   getZoom: () => zoom,
-  setZoom: (z) => { zoom = clampZoom(z); layoutStage(); },
+  setZoom: (z) => { if (page) { zoom = clampZoom(z); layoutStage(); } },
   onZoomEnd: () => renderPage()
 });
 // 写真の画面
@@ -783,6 +1015,7 @@ createNav($('editBody'), $('editWrap'), {
 function renderPins() {
   stage.querySelectorAll('.pin').forEach((el) => el.remove());
   for (const pin of pins) {
+    if (pin.drawingId !== currentId) continue;          // 表示中の図面のピンだけ
     const el = document.createElement('div');
     el.className = 'pin' + (pin.id === selectedId ? ' selected' : '');
     el.textContent = pin.no;
@@ -796,8 +1029,8 @@ function renderPins() {
 function renderList() {
   const list = $('list');
   list.innerHTML = '';
-  $('count').textContent = pins.length;
-  const sorted = pins.slice().sort((a, b) => a.no - b.no);
+  const sorted = currentId ? pinsOf(currentId) : [];
+  $('count').textContent = sorted.length;
   for (const pin of sorted) {
     const n = photos.filter((p) => p.pinId === pin.id).length;
     const li = document.createElement('li');
@@ -919,11 +1152,10 @@ async function addPhotos(files) {
 }
 
 async function deletePhotos(targets) {
-  for (const ph of targets) {
-    await tx('photoFiles', 'readwrite', (s) => s.delete(ph.id));
-    await tx('photos', 'readwrite', (s) => s.delete(ph.id));
-    await tx('inks', 'readwrite', (s) => s.delete('photo:' + ph.id));
-  }
+  if (!targets.length) return;
+  await tx('photoFiles', 'readwrite', (s) => { targets.forEach((ph) => s.delete(ph.id)); });
+  await tx('photos', 'readwrite', (s) => { targets.forEach((ph) => s.delete(ph.id)); });
+  await tx('inks', 'readwrite', (s) => { targets.forEach((ph) => s.delete('photo:' + ph.id)); });
   const ids = new Set(targets.map((p) => p.id));
   photos = photos.filter((p) => !ids.has(p.id));
 }
@@ -1078,17 +1310,29 @@ function closeEditor() {
 /* ---------- 台帳（PDFとExcelで共通の部分） ---------- */
 const LEDGER_FONT = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif';
 
-// 台帳に載せる順番に並べる（ピン番号順 → 写真の追加順）
-function buildLedgerItems() {
+// 台帳に載せる図面（ピンのある図面だけ。タブの順）
+function ledgerTargets() {
+  const only = $('lgOnly').checked;
+  return drawings
+    .filter((d) => (!only || d.id === currentId) && pins.some((p) => p.drawingId === d.id))
+    .map((d) => ({ drawing: d, pins: pinsOf(d.id) }));
+}
+
+// 台帳に載せる順番に並べる（図面の順 → ピン番号順 → 写真の追加順）
+function buildLedgerItems(groups) {
   const items = [];
-  const sorted = pins.slice().sort((a, b) => a.no - b.no);
-  for (const pin of sorted) {
-    const mine = photos.filter((p) => p.pinId === pin.id).sort((a, b) => a.createdAt - b.createdAt);
-    if (!mine.length) {
-      items.push({ pin: pin, photo: null, index: 0, total: 0, first: true });   // 写真のないピンも載せる
-      continue;
+  for (const g of groups) {
+    for (const pin of g.pins) {
+      const mine = photos.filter((p) => p.pinId === pin.id).sort((a, b) => a.createdAt - b.createdAt);
+      if (!mine.length) {
+        // 写真のないピンも載せる
+        items.push({ drawing: g.drawing, pin: pin, photo: null, index: 0, total: 0, first: true });
+        continue;
+      }
+      mine.forEach((ph, i) => items.push({
+        drawing: g.drawing, pin: pin, photo: ph, index: i + 1, total: mine.length, first: i === 0
+      }));
     }
-    mine.forEach((ph, i) => items.push({ pin: pin, photo: ph, index: i + 1, total: mine.length, first: i === 0 }));
   }
   return items;
 }
@@ -1103,14 +1347,45 @@ function ledgerBodyText(item) {
   return text;
 }
 
+// 図面への手書きを取り出す
+async function drawingStrokes(id) {
+  if (id === currentId) return drawLayer.getStrokes();
+  const rec = await tx('inks', 'readonly', (s) => s.get('drawing:' + id));
+  return rec ? rec.strokes : [];
+}
+
+// 台帳を作る間だけ、表示中以外の図面のPDFを開く
+function createPdfPool() {
+  let doc = null, key = null;
+  return {
+    async page(d) {
+      const k = drawingKey(d);
+      if (pdfDoc && pdfDocKey === k) return pdfDoc.getPage(d.pageNo || 1);
+      if (key !== k) {
+        if (doc) doc.destroy();
+        doc = null;
+        key = null;
+        doc = await openPdf(await getPdfData(d));
+        key = k;
+      }
+      return doc.getPage(d.pageNo || 1);
+    },
+    close() {
+      if (doc) doc.destroy();
+      doc = null;
+      key = null;
+    }
+  };
+}
+
 // 図面・手書き・ピン番号を1枚の画像にする
-async function renderMapCanvas(maxW, maxH, pinR) {
-  const base = page.getViewport({ scale: 1 });
-  const vp = page.getViewport({ scale: Math.min(maxW / base.width, maxH / base.height) });
+async function renderMapCanvas(pg, strokes, mapPins, maxW, maxH, pinR) {
+  const base = pg.getViewport({ scale: 1 });
+  const vp = pg.getViewport({ scale: Math.min(maxW / base.width, maxH / base.height) });
   const tmp = document.createElement('canvas');
   tmp.width = Math.max(1, Math.floor(vp.width));
   tmp.height = Math.max(1, Math.floor(vp.height));
-  await page.render({ canvasContext: tmp.getContext('2d'), viewport: vp }).promise;
+  await pg.render({ canvasContext: tmp.getContext('2d'), viewport: vp }).promise;
 
   const canvas = document.createElement('canvas');
   const w = tmp.width, h = tmp.height;
@@ -1122,10 +1397,10 @@ async function renderMapCanvas(maxW, maxH, pinR) {
   ctx.drawImage(tmp, 0, 0);
   tmp.width = 0;
 
-  for (const s of drawLayer.getStrokes()) drawStroke(ctx, s, w, h, 0);
+  for (const s of strokes) drawStroke(ctx, s, w, h, 0);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  for (const pin of pins.slice().sort((a, b) => a.no - b.no)) {
+  for (const pin of mapPins) {
     const cx = pin.x * w, cy = pin.y * h;
     ctx.beginPath();
     ctx.arc(cx, cy, pinR, 0, Math.PI * 2);
@@ -1278,9 +1553,10 @@ async function drawLedgerRow(ctx, x, y, item) {
     ctx.textBaseline = 'top';
   }
 
-  // 説明欄の上3段（番号・タイトル・撮影日時）
+  // 説明欄の上4段（図面・番号・タイトル・撮影日時）
   const pin = item.pin;
   const fields = [
+    ['図面', drawingName(item.drawing), 8, 1],
     ['番号', ledgerNumText(item), 8, 1],
     ['タイトル', pin.title || '', 13, 2],
     ['撮影日時', item.photo ? formatDate(item.photo.takenAt) : '－', 8, 1]
@@ -1326,18 +1602,28 @@ async function drawLedgerRow(ctx, x, y, item) {
   for (const ly of lineYs) strokeLine(ctx, ix, ly, ix + iw, ly);
 }
 
-// 位置図のページ
-async function drawMapPage(info) {
-  const base = page.getViewport({ scale: 1 });
+// 位置図のページ（図面1枚につき1ページ）
+async function drawMapPage(info, group, pool) {
+  const pg = await pool.page(group.drawing);
+  const strokes = await drawingStrokes(group.drawing.id);
+  const base = pg.getViewport({ scale: 1 });
   const landscape = base.width > base.height;         // 横長の図面は、用紙も横向きにする
   const canvas = newPageCanvas(landscape);
   const ctx = canvas.getContext('2d');
   drawLedgerHeader(ctx, canvas.width, canvas.height, '位置図', info);
 
-  const ax = mm(LG.left), ay = mm(LG.bodyTop);
+  const ax = mm(LG.left);
+  let ay = mm(LG.bodyTop);
   const aw = canvas.width - mm(LG.left) - mm(LG.right);
+  ctx.fillStyle = '#111';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  setFont(ctx, 3.6, false);
+  ctx.fillText(fitText(ctx, '図面：' + drawingName(group.drawing), aw), ax, ay);
+  ay += mm(6.5);
   const ah = canvas.height - ay - mm(LG.bottom) - mm(6);
-  const map = await renderMapCanvas(aw, ah, mm(2.4));
+
+  const map = await renderMapCanvas(pg, strokes, group.pins, aw, ah, mm(2.4));
   const w = map.width, h = map.height;
   const dx = ax + Math.round((aw - w) / 2), dy = ay + Math.round((ah - h) / 2);
   ctx.drawImage(map, dx, dy);
@@ -1349,7 +1635,7 @@ async function drawMapPage(info) {
   return { canvas: canvas, landscape: landscape };
 }
 
-async function buildPdf(info, items, withMap, say) {
+async function buildPdf(info, groups, items, withMap, say, pool) {
   let doc = null;
   const addPage = (canvas, landscape) => {
     const o = landscape ? 'landscape' : 'portrait';
@@ -1362,10 +1648,12 @@ async function buildPdf(info, items, withMap, say) {
   const progress = () => say('作成中… ' + info.pageNo + ' / ' + info.pageCount + ' ページ');
 
   if (withMap) {
-    info.pageNo++;
-    await progress();
-    const map = await drawMapPage(info);
-    addPage(map.canvas, map.landscape);
+    for (const g of groups) {
+      info.pageNo++;
+      await progress();
+      const map = await drawMapPage(info, g, pool);
+      addPage(map.canvas, map.landscape);
+    }
   }
   for (let i = 0; i < items.length; i += 3) {
     info.pageNo++;
@@ -1385,10 +1673,10 @@ async function buildPdf(info, items, withMap, say) {
 /* ---------- 台帳のExcel出力 ---------- */
 // Excelのレイアウト。A4縦に写真3枚、右側に説明欄
 const XL = {
-  colW: [56, 10, 26],              // 列の幅（写真・項目名・内容）
-  headH: 22, gapH: 6,              // 見出しの行と、すき間の行の高さ
-  rowH: [22, 36, 22, 18, 126],     // 1段の中の行の高さ（番号・タイトル・撮影日時・「説明」・説明の本文）
-  imgW: 384, imgH: 291             // 写真の表示サイズ（px）。写真のセルより少し小さくする
+  colW: [56, 10, 26],                  // 列の幅（写真・項目名・内容）
+  headH: 22, gapH: 6,                  // 見出しの行と、すき間の行の高さ
+  rowH: [20, 20, 34, 20, 18, 112],     // 1段の中の行の高さ（図面・番号・タイトル・撮影日時・「説明」・説明の本文）
+  imgW: 384, imgH: 291                 // 写真の表示サイズ（px）。写真のセルより少し小さくする
 };
 const XL_MARGINS = { left: 0.6, right: 0.3, top: 0.4, bottom: 0.45, header: 0.2, footer: 0.2 };
 const XL_THIN = { style: 'thin', color: { argb: 'FF111111' } };
@@ -1432,13 +1720,14 @@ async function excelPhotoData(photo) {
   return data;
 }
 
-// 写真1段分（5行）を作る。r は一番上の行番号
+// 写真1段分（6行）を作る。r は一番上の行番号
 async function excelRow(wb, ws, r, item) {
+  const n = XL.rowH.length;
   XL.rowH.forEach((h, k) => { ws.getRow(r + k).height = h; });
-  ws.mergeCells(r, 1, r + 4, 1);          // 写真のセル
-  ws.mergeCells(r + 3, 2, r + 3, 3);      // 「説明」の見出し
-  ws.mergeCells(r + 4, 2, r + 4, 3);      // 説明の本文
-  for (let k = 0; k < 5; k++) {
+  ws.mergeCells(r, 1, r + n - 1, 1);      // 写真のセル
+  ws.mergeCells(r + 4, 2, r + 4, 3);      // 「説明」の見出し
+  ws.mergeCells(r + 5, 2, r + 5, 3);      // 説明の本文
+  for (let k = 0; k < n; k++) {
     for (let c = 1; c <= 3; c++) {
       const cell = ws.getCell(r + k, c);
       cell.border = XL_BORDER;
@@ -1452,14 +1741,16 @@ async function excelRow(wb, ws, r, item) {
     c.fill = XL_GRAY;
     c.font = xlFont(9);
   };
-  label(r, '番号');
-  label(r + 1, 'タイトル');
-  label(r + 2, '撮影日時');
-  label(r + 3, '説明');
-  ws.getCell(r, 3).value = ledgerNumText(item);
-  ws.getCell(r + 1, 3).value = item.pin.title || '';
-  ws.getCell(r + 2, 3).value = item.photo ? formatDate(item.photo.takenAt) : '－';
-  const body = ws.getCell(r + 4, 2);
+  label(r, '図面');
+  label(r + 1, '番号');
+  label(r + 2, 'タイトル');
+  label(r + 3, '撮影日時');
+  label(r + 4, '説明');
+  ws.getCell(r, 3).value = drawingName(item.drawing);
+  ws.getCell(r + 1, 3).value = ledgerNumText(item);
+  ws.getCell(r + 2, 3).value = item.pin.title || '';
+  ws.getCell(r + 3, 3).value = item.photo ? formatDate(item.photo.takenAt) : '－';
+  const body = ws.getCell(r + 5, 2);
   body.value = ledgerBodyText(item);
   body.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
 
@@ -1478,41 +1769,47 @@ async function excelRow(wb, ws, r, item) {
   }
 }
 
-async function buildExcel(info, items, withMap, say) {
+async function buildExcel(info, groups, items, withMap, say, pool) {
   const wb = new window.ExcelJS.Workbook();
   wb.created = new Date();
   const headText = (name) => name + (info.title ? '　　工事名：' + info.title : '');
 
-  // 位置図のシート
+  // 位置図のシート（図面1枚につき1シート）
   if (withMap) {
-    await say('作成中… 位置図');
-    const base = page.getViewport({ scale: 1 });
-    const landscape = base.width > base.height;
-    const ws = wb.addWorksheet('位置図', {
-      pageSetup: {
-        paperSize: 9, orientation: landscape ? 'landscape' : 'portrait',
-        fitToPage: true, fitToWidth: 1, fitToHeight: 1, margins: XL_MARGINS
-      },
-      views: [{ showGridLines: false }]
-    });
-    ws.getRow(1).height = XL.headH;
-    const c = ws.getCell(1, 1);
-    c.value = headText('位置図') + '　　作成日：' + info.date;
-    c.font = xlFont(12, true);
-    c.alignment = { vertical: 'middle' };
-    const boxW = landscape ? 960 : 640, boxH = landscape ? 580 : 860;   // 表示サイズの上限（px）
-    const map = await renderMapCanvas(boxW * 2.5, boxH * 2.5, 22);
-    const k = Math.min(boxW / map.width, boxH / map.height);
-    const id = wb.addImage({ base64: map.toDataURL('image/jpeg', 0.92), extension: 'jpeg' });
-    ws.addImage(id, {
-      tl: { col: 0, row: 2 },
-      ext: { width: Math.round(map.width * k), height: Math.round(map.height * k) }
-    });
-    map.width = 0;
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      await say('作成中… 位置図 ' + (gi + 1) + ' / ' + groups.length);
+      const pg = await pool.page(g.drawing);
+      const strokes = await drawingStrokes(g.drawing.id);
+      const base = pg.getViewport({ scale: 1 });
+      const landscape = base.width > base.height;
+      const ws = wb.addWorksheet(groups.length > 1 ? '位置図' + (gi + 1) : '位置図', {
+        pageSetup: {
+          paperSize: 9, orientation: landscape ? 'landscape' : 'portrait',
+          fitToPage: true, fitToWidth: 1, fitToHeight: 1, margins: XL_MARGINS
+        },
+        views: [{ showGridLines: false }]
+      });
+      ws.getRow(1).height = XL.headH;
+      const c = ws.getCell(1, 1);
+      c.value = headText('位置図') + '　　図面：' + drawingName(g.drawing) + '　　作成日：' + info.date;
+      c.font = xlFont(12, true);
+      c.alignment = { vertical: 'middle' };
+      const boxW = landscape ? 960 : 640, boxH = landscape ? 580 : 860;   // 表示サイズの上限（px）
+      const map = await renderMapCanvas(pg, strokes, g.pins, boxW * 2.5, boxH * 2.5, 22);
+      const k = Math.min(boxW / map.width, boxH / map.height);
+      const id = wb.addImage({ base64: map.toDataURL('image/jpeg', 0.92), extension: 'jpeg' });
+      ws.addImage(id, {
+        tl: { col: 0, row: 2 },
+        ext: { width: Math.round(map.width * k), height: Math.round(map.height * k) }
+      });
+      map.width = 0;
+    }
   }
 
   // 写真台帳のシート（1ページ = 見出し + 写真3段）
   if (items.length) {
+    const n = XL.rowH.length;
     const ws = wb.addWorksheet('写真台帳', {
       pageSetup: { paperSize: 9, orientation: 'portrait', margins: XL_MARGINS },
       headerFooter: { oddFooter: '&C&P / &N' },
@@ -1541,8 +1838,8 @@ async function buildExcel(info, items, withMap, say) {
       for (let j = 0; j < 3 && i + j < items.length; j++) {
         await say('作成中… ' + (i + j + 1) + ' / ' + items.length + ' 枚');
         await excelRow(wb, ws, r, items[i + j]);
-        ws.getRow(r + 5).height = XL.gapH;
-        r += 6;
+        ws.getRow(r + n).height = XL.gapH;
+        r += n + 1;
       }
       // 3段ごとに改ページ
       if (i + 3 < items.length) {
@@ -1564,11 +1861,23 @@ function showLedgerState(state) {
   $('lgDone').hidden = state !== 'done';
 }
 
+function updateLedgerSummary() {
+  const groups = ledgerTargets();
+  if (!groups.length) {
+    $('lgSummary').textContent = 'ピンのある図面がありません。';
+    return;
+  }
+  const items = buildLedgerItems(groups);
+  const nPins = groups.reduce((n, g) => n + g.pins.length, 0);
+  const nPhotos = items.filter((it) => it.photo).length;
+  $('lgSummary').textContent = '図面 ' + groups.length + '枚 ／ ピン ' + nPins + '件 ／ 写真 ' + nPhotos + '枚 → '
+    + ($('lgMap').checked ? '位置図 ' + groups.length + 'ページ ＋ ' : '')
+    + '写真 ' + Math.ceil(items.length / 3) + 'ページ';
+}
+
 function openLedger() {
-  if (!page) { alert('先に図面PDFを開いてください。'); return; }
-  const items = buildLedgerItems();
-  $('lgSummary').textContent = 'ピン ' + pins.length + '件 ／ 写真 ' + photos.length + '枚 → 写真のページは '
-    + Math.ceil(items.length / 3) + 'ページ';
+  if (!drawings.length) { alert('先に図面を追加してください。'); return; }
+  updateLedgerSummary();
   showLedgerState('form');
   $('ledger').hidden = false;
 }
@@ -1582,9 +1891,10 @@ async function makeLedger(kind) {
   const title = $('lgTitle').value.trim();
   try { localStorage.setItem('genba-ledger-title', title); } catch (err) {}
   const withMap = $('lgMap').checked;
-  const items = buildLedgerItems();
-  const pageCount = Math.ceil(items.length / 3) + (withMap ? 1 : 0);
-  if (!pageCount) { alert('出力する内容がありません。ピンを追加してください。'); return; }
+  const groups = ledgerTargets();
+  if (!groups.length) { alert('出力する内容がありません。ピンを追加してください。'); return; }
+  const items = buildLedgerItems(groups);
+  const pageCount = Math.ceil(items.length / 3) + (withMap ? groups.length : 0);
 
   showLedgerState('work');
   const say = async (text) => {
@@ -1599,6 +1909,7 @@ async function makeLedger(kind) {
     pageCount: pageCount
   };
 
+  const pool = createPdfPool();
   try {
     let blob, ext, result;
     if (kind === 'excel') {
@@ -1607,12 +1918,12 @@ async function makeLedger(kind) {
         await loadScript(EXCELJS_URL);
       }
       if (!window.ExcelJS) throw new Error('Excel作成の部品を読み込めませんでした。');
-      blob = await buildExcel(info, items, withMap, say);
+      blob = await buildExcel(info, groups, items, withMap, say, pool);
       ext = '.xlsx';
       result = '台帳（Excel）ができました。';
     } else {
       if (!window.jspdf) throw new Error('PDF作成の部品を読み込めませんでした。ネット接続を確認して、アプリを開き直してください。');
-      blob = await buildPdf(info, items, withMap, say);
+      blob = await buildPdf(info, groups, items, withMap, say, pool);
       ext = '.pdf';
       result = '台帳（PDF・全' + pageCount + 'ページ）ができました。';
     }
@@ -1634,8 +1945,10 @@ async function makeLedger(kind) {
     showLedgerState('done');
   } catch (err) {
     console.error(err);
-    alert('台帳を作成できませんでした：' + err.message);
+    alert('台帳を作成できませんでした：' + (err && err.message ? err.message : err));
     showLedgerState('form');
+  } finally {
+    pool.close();
   }
 }
 
@@ -1644,6 +1957,8 @@ $('lgCancel').addEventListener('click', closeLedger);
 $('lgClose').addEventListener('click', closeLedger);
 $('lgMake').addEventListener('click', () => makeLedger('pdf'));
 $('lgExcel').addEventListener('click', () => makeLedger('excel'));
+$('lgMap').addEventListener('change', updateLedgerSummary);
+$('lgOnly').addEventListener('change', updateLedgerSummary);
 
 $('lgDownload').addEventListener('click', () => {
   if (!ledgerBlob) return;
@@ -1672,21 +1987,96 @@ $('lgShare').addEventListener('click', async () => {
 });
 
 /* ---------- 操作 ---------- */
-$('file').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const hasData = pins.length || drawLayer.getStrokes().length;
-  if (hasData && !confirm('図面を入れ替えると、今あるピン・写真・手書きはすべて削除されます。よろしいですか？')) {
-    e.target.value = '';
-    return;
-  }
-  const buffer = await file.arrayBuffer();
+$('file').addEventListener('change', (e) => {
+  const files = Array.from(e.target.files);
   e.target.value = '';
+  if (files.length) addDrawingFiles(files);
+});
+
+$('addBtn').addEventListener('click', () => {
+  if (!page) { alert('先に図面を追加してください。'); return; }
+  if (drawMode) setDrawMode(false);
+  setAdding(!adding);
+});
+
+$('drawBtn').addEventListener('click', () => {
+  if (!page) { alert('先に図面を追加してください。'); return; }
+  setDrawMode(!drawMode);
+});
+
+stage.addEventListener('click', async (e) => {
+  if (!adding || !currentId) return;
+  const r = stage.getBoundingClientRect();
+  const pin = {
+    id: newId(),
+    drawingId: currentId,
+    no: pinsOf(currentId).reduce((max, p) => Math.max(max, p.no), 0) + 1,   // 番号は図面ごとに1から
+    x: (e.clientX - r.left) / r.width,      // 図面上の位置を0〜1で保存
+    y: (e.clientY - r.top) / r.height,
+    title: '',
+    memo: '',
+    createdAt: Date.now()
+  };
+  pins.push(pin);
+  await tx('pins', 'readwrite', (s) => s.put(pin));
+  setAdding(false);
+  select(pin.id, false);
+});
+
+$('dTitle').addEventListener('input', () => updateSelected({ title: $('dTitle').value }));
+$('dMemo').addEventListener('input', () => updateSelected({ memo: $('dMemo').value }));
+
+$('dDelete').addEventListener('click', async () => {
+  const pin = pins.find((p) => p.id === selectedId);
+  if (!pin) return;
+  const mine = photos.filter((p) => p.pinId === pin.id);
+  const msg = 'ピン ' + pin.no + ' を削除しますか？' + (mine.length ? '\n写真' + mine.length + '枚も一緒に削除されます。' : '');
+  if (!confirm(msg)) return;
+  await deletePhotos(mine);
+  pins = pins.filter((p) => p.id !== pin.id);
+  await tx('pins', 'readwrite', (s) => s.delete(pin.id));
+  select(null, false);
+});
+
+for (const id of ['camera', 'library']) {
+  $(id).addEventListener('change', (e) => {
+    const files = Array.from(e.target.files);
+    e.target.value = '';
+    addPhotos(files);
+  });
+}
+
+$('zoomIn').addEventListener('click', () => setZoom(zoom * 1.5));
+$('zoomOut').addEventListener('click', () => setZoom(zoom / 1.5));
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { renderPage(); renderEditor(); }, 200);
+});
+
+/* ---------- 起動 ---------- */
+(async () => {
   try {
-    await showPdf(buffer);
+    try { $('lgTitle').value = localStorage.getItem('genba-ledger-title') || ''; } catch (err) {}
+    db = await openDB();
+    // データが自動で消されにくくなるようブラウザに依頼する（対応ブラウザのみ）
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    drawings = await tx('drawings', 'readonly', (s) => s.getAll());
+    sortDrawings();
+    pins = await tx('pins', 'readonly', (s) => s.getAll());
+    photos = await tx('photos', 'readonly', (s) => s.getAll());
+    renderTabs();
+    let lastId = null;
+    try { lastId = localStorage.getItem('genba-current'); } catch (err) {}
+    const start = drawings.find((d) => d.id === lastId) || drawings[0];
+    if (start) await showDrawing(start.id);
+    else select(null, false);
   } catch (err) {
     console.error(err);
-    alert('PDFを開けませんでした：' + err.message);
-    return;
+    alert('起動時にエラーが発生しました：' + err.message);
   }
-  await tx('
+})();
+</script>
+</body>
+</html>
