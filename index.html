@@ -25,6 +25,7 @@
   }
   button.on { background: #f59e0b; }
   button.danger { background: #fee2e2; color: #b91c1c; }
+  button.small { font-size: 13px; padding: 4px 10px; }
   main { flex: 1; display: flex; min-height: 0; }
 
   /* 図面エリア */
@@ -34,10 +35,13 @@
   #stage canvas { display: block; width: 100%; height: 100%; }
   #stage.adding { cursor: crosshair; }
   .pin {
-    position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px;
+    position: absolute;
+    width: var(--pin, 32px); height: var(--pin, 32px);
+    margin: calc(var(--pin, 32px) / -2) 0 0 calc(var(--pin, 32px) / -2);
     display: flex; align-items: center; justify-content: center;
     border-radius: 50%; border: 2px solid #fff;
-    background: #dc2626; color: #fff; font-size: 14px; font-weight: bold;
+    background: #dc2626; color: #fff; font-weight: bold;
+    font-size: calc(var(--pin, 32px) * 0.45);
     box-shadow: 0 1px 4px rgba(0,0,0,.5); cursor: pointer;
     user-select: none; -webkit-user-select: none;
   }
@@ -45,7 +49,7 @@
 
   /* 右側パネル */
   aside {
-    width: 300px; display: flex; flex-direction: column;
+    width: 300px; overflow-y: auto;
     background: #f9fafb; border-left: 1px solid #d1d5db;
   }
   aside h2 { font-size: 15px; margin: 0; padding: 10px; background: #e5e7eb; }
@@ -55,9 +59,27 @@
     font-size: 16px; padding: 8px; width: 100%;
     border: 1px solid #9ca3af; border-radius: 6px; font-family: inherit;
   }
-  #list { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+  .row { display: flex; gap: 8px; }
+  .row .btn { flex: 1; text-align: center; background: #dbeafe; }
+  .sub { font-size: 14px; font-weight: bold; }
+  #list { list-style: none; margin: 0; padding: 0; }
   #list li { padding: 12px 10px; border-bottom: 1px solid #e5e7eb; cursor: pointer; }
   #list li.selected { background: #dbeafe; }
+
+  /* 写真 */
+  #photos { display: flex; flex-direction: column; gap: 8px; }
+  .photo {
+    display: flex; flex-direction: column; gap: 6px; padding: 6px;
+    background: #fff; border: 1px solid #d1d5db; border-radius: 6px;
+  }
+  .photo img { display: block; width: 100%; border-radius: 4px; cursor: pointer; }
+  .photo .meta { display: flex; align-items: center; font-size: 13px; color: #4b5563; }
+  #photoView {
+    position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,.9);
+  }
+  #photoView img { max-width: 100%; max-height: 100%; }
 </style>
 </head>
 <body>
@@ -83,7 +105,17 @@
       <h2>ピン <span id="dNo"></span> の内容</h2>
       <div class="body">
         <input type="text" id="dTitle" placeholder="タイトル（例：1階廊下 ひび割れ）">
-        <textarea id="dMemo" rows="4" placeholder="メモ"></textarea>
+        <textarea id="dMemo" rows="3" placeholder="メモ"></textarea>
+        <div class="row">
+          <label class="btn">写真を撮る
+            <input type="file" id="camera" accept="image/*" capture="environment" hidden>
+          </label>
+          <label class="btn">写真を選ぶ
+            <input type="file" id="library" accept="image/*" multiple hidden>
+          </label>
+        </div>
+        <div class="sub">写真（<span id="photoCount">0</span>枚）</div>
+        <div id="photos"></div>
         <button id="dDelete" class="danger">このピンを削除</button>
       </div>
     </div>
@@ -92,6 +124,8 @@
   </aside>
 </main>
 
+<div id="photoView" hidden><img id="photoViewImg" alt=""></div>
+
 <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
 <script>
 const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/';
@@ -99,6 +133,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.js';
 
 const DRAWING_ID = 'main';        // 今は図面1枚だけ。後のステップで複数対応にする
 const MAX_PIXELS = 12000000;      // iPadのメモリ制限対策（描画サイズの上限）
+const PIN_SIZE = 32;              // ピンの基本の大きさ（px）
+const PIN_GROW_MAX = 2;           // 拡大時にピンが最大何倍まで大きくなるか
+const PHOTO_MAX = 1600;           // 写真の長辺の最大サイズ（px）。これより大きい写真は縮小して保存
 
 const $ = (id) => document.getElementById(id);
 const viewer = $('viewer');
@@ -108,19 +145,32 @@ let db = null;
 let page = null;        // 表示中のPDFページ
 let zoom = 1;
 let pins = [];
+let photos = [];        // 写真の情報（コメントなど）。画像本体は別に保存
 let selectedId = null;
 let adding = false;
 let renderSeq = 0;
+let photoSeq = 0;
+let photoUrls = [];
+
+function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2);
+}
 
 /* ---------- データ保存（IndexedDB） ---------- */
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open('genba-app', 1);
+    const req = indexedDB.open('genba-app', 2);
     req.onupgradeneeded = () => {
-      req.result.createObjectStore('drawings', { keyPath: 'id' });
-      req.result.createObjectStore('pins', { keyPath: 'id' });
+      const d = req.result;
+      for (const name of ['drawings', 'pins', 'photos', 'photoFiles']) {
+        if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, { keyPath: 'id' });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onblocked = () => alert('このアプリを開いている他のタブを閉じてから、開き直してください。');
+    req.onsuccess = () => {
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -130,6 +180,7 @@ function tx(store, mode, fn) {
     const req = fn(t.objectStore(store));
     t.oncomplete = () => resolve(req.result);
     t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
   });
 }
 
@@ -152,6 +203,11 @@ async function showPdf(buffer) {
 async function renderPage() {
   if (!page) return;
   const seq = ++renderSeq;
+
+  // 拡大に合わせてピンも少し大きくする
+  const grow = Math.min(PIN_GROW_MAX, Math.max(1, Math.sqrt(zoom)));
+  stage.style.setProperty('--pin', Math.round(PIN_SIZE * grow) + 'px');
+
   const base = page.getViewport({ scale: 1 });
   const fit = (viewer.clientWidth - 20) / base.width;   // 100% = 横幅ぴったり
   const cssScale = fit * zoom;
@@ -204,9 +260,10 @@ function renderList() {
   $('count').textContent = pins.length;
   const sorted = pins.slice().sort((a, b) => a.no - b.no);
   for (const pin of sorted) {
+    const n = photos.filter((p) => p.pinId === pin.id).length;
     const li = document.createElement('li');
     li.className = pin.id === selectedId ? 'selected' : '';
-    li.textContent = pin.no + '　' + (pin.title || '（タイトルなし）');
+    li.textContent = pin.no + '　' + (pin.title || '（タイトルなし）') + (n ? '（写真' + n + '枚）' : '');
     li.addEventListener('click', () => select(pin.id, true));
     list.appendChild(li);
   }
@@ -215,10 +272,12 @@ function renderList() {
 function renderDetail() {
   const pin = pins.find((p) => p.id === selectedId);
   $('detail').hidden = !pin;
-  if (!pin) return;
-  $('dNo').textContent = pin.no;
-  $('dTitle').value = pin.title;
-  $('dMemo').value = pin.memo;
+  if (pin) {
+    $('dNo').textContent = pin.no;
+    $('dTitle').value = pin.title;
+    $('dMemo').value = pin.memo;
+  }
+  renderPhotos();
 }
 
 function select(id, scrollToPin) {
@@ -245,11 +304,137 @@ async function updateSelected(patch) {
   await tx('pins', 'readwrite', (s) => s.put(pin));
 }
 
+/* ---------- 写真 ---------- */
+// 写真を縮小してJPEGに変換する（保存容量の節約）
+function shrinkImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, PHOTO_MAX / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.naturalWidth * k);
+      canvas.height = Math.round(img.naturalHeight * k);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob((blob) => {
+        canvas.width = 0;
+        if (blob) resolve(blob); else reject(new Error('画像の変換に失敗しました'));
+      }, 'image/jpeg', 0.85);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('画像を読み込めません')); };
+    img.src = url;
+  });
+}
+
+async function addPhotos(files) {
+  const pin = pins.find((p) => p.id === selectedId);
+  if (!pin || !files.length) return;
+  let failed = 0;
+  for (const file of files) {
+    try {
+      const blob = await shrinkImage(file);
+      const data = await blob.arrayBuffer();
+      const ph = {
+        id: newId(),
+        pinId: pin.id,
+        comment: '',
+        takenAt: file.lastModified || Date.now(),   // 撮影日時（台帳に使う）
+        createdAt: Date.now()
+      };
+      await tx('photoFiles', 'readwrite', (s) => s.put({ id: ph.id, type: 'image/jpeg', data: data }));
+      await tx('photos', 'readwrite', (s) => s.put(ph));
+      photos.push(ph);
+    } catch (err) {
+      console.error(err);
+      failed++;
+    }
+  }
+  renderList();
+  renderPhotos();
+  if (failed) alert(failed + '枚の写真を保存できませんでした。');
+}
+
+async function deletePhotos(targets) {
+  for (const ph of targets) {
+    await tx('photoFiles', 'readwrite', (s) => s.delete(ph.id));
+    await tx('photos', 'readwrite', (s) => s.delete(ph.id));
+  }
+  const ids = new Set(targets.map((p) => p.id));
+  photos = photos.filter((p) => !ids.has(p.id));
+}
+
+function formatDate(t) {
+  return new Date(t).toLocaleString('ja-JP', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+  });
+}
+
+async function renderPhotos() {
+  const seq = ++photoSeq;
+  const mine = photos.filter((p) => p.pinId === selectedId).sort((a, b) => a.createdAt - b.createdAt);
+  const files = await Promise.all(mine.map((ph) => tx('photoFiles', 'readonly', (s) => s.get(ph.id))));
+  if (seq !== photoSeq) return;                 // 途中で別のピンが選ばれたら中止
+
+  photoUrls.forEach((u) => URL.revokeObjectURL(u));
+  photoUrls = [];
+  const box = $('photos');
+  box.innerHTML = '';
+  $('photoCount').textContent = mine.length;
+
+  mine.forEach((ph, i) => {
+    const f = files[i];
+    if (!f) return;
+    const url = URL.createObjectURL(new Blob([f.data], { type: f.type }));
+    photoUrls.push(url);
+
+    const card = document.createElement('div');
+    card.className = 'photo';
+
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = '写真' + (i + 1);
+    img.addEventListener('click', () => {
+      $('photoViewImg').src = url;
+      $('photoView').hidden = false;
+    });
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const label = document.createElement('span');
+    label.textContent = '写真' + (i + 1) + '　' + formatDate(ph.takenAt);
+    const sp = document.createElement('span');
+    sp.className = 'spacer';
+    const del = document.createElement('button');
+    del.className = 'danger small';
+    del.textContent = '削除';
+    del.addEventListener('click', async () => {
+      if (!confirm('写真' + (i + 1) + ' を削除しますか？')) return;
+      await deletePhotos([ph]);
+      renderList();
+      renderPhotos();
+    });
+    meta.append(label, sp, del);
+
+    const ta = document.createElement('textarea');
+    ta.rows = 2;
+    ta.placeholder = 'コメント（台帳の説明欄に入ります）';
+    ta.value = ph.comment;
+    ta.addEventListener('input', () => {
+      ph.comment = ta.value;
+      tx('photos', 'readwrite', (s) => s.put(ph));
+    });
+
+    card.append(img, meta, ta);
+    box.appendChild(card);
+  });
+}
+
 /* ---------- 操作 ---------- */
 $('file').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  if (pins.length && !confirm('図面を入れ替えると、今あるピンはすべて削除されます。よろしいですか？')) {
+  if (pins.length && !confirm('図面を入れ替えると、今あるピンと写真はすべて削除されます。よろしいですか？')) {
     e.target.value = '';
     return;
   }
@@ -264,7 +449,10 @@ $('file').addEventListener('change', async (e) => {
   }
   await tx('drawings', 'readwrite', (s) => s.put({ id: DRAWING_ID, name: file.name, data: buffer }));
   await tx('pins', 'readwrite', (s) => s.clear());
+  await tx('photos', 'readwrite', (s) => s.clear());
+  await tx('photoFiles', 'readwrite', (s) => s.clear());
   pins = [];
+  photos = [];
   select(null, false);
 });
 
@@ -277,7 +465,7 @@ stage.addEventListener('click', async (e) => {
   if (!adding) return;
   const r = stage.getBoundingClientRect();
   const pin = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+    id: newId(),
     drawingId: DRAWING_ID,
     no: pins.reduce((max, p) => Math.max(max, p.no), 0) + 1,
     x: (e.clientX - r.left) / r.width,      // 図面上の位置を0〜1で保存
@@ -297,10 +485,27 @@ $('dMemo').addEventListener('input', () => updateSelected({ memo: $('dMemo').val
 
 $('dDelete').addEventListener('click', async () => {
   const pin = pins.find((p) => p.id === selectedId);
-  if (!pin || !confirm('ピン ' + pin.no + ' を削除しますか？')) return;
+  if (!pin) return;
+  const mine = photos.filter((p) => p.pinId === pin.id);
+  const msg = 'ピン ' + pin.no + ' を削除しますか？' + (mine.length ? '\n写真' + mine.length + '枚も一緒に削除されます。' : '');
+  if (!confirm(msg)) return;
+  await deletePhotos(mine);
   pins = pins.filter((p) => p.id !== pin.id);
   await tx('pins', 'readwrite', (s) => s.delete(pin.id));
   select(null, false);
+});
+
+for (const id of ['camera', 'library']) {
+  $(id).addEventListener('change', (e) => {
+    const files = Array.from(e.target.files);
+    e.target.value = '';
+    addPhotos(files);
+  });
+}
+
+$('photoView').addEventListener('click', () => {
+  $('photoView').hidden = true;
+  $('photoViewImg').removeAttribute('src');
 });
 
 $('zoomIn').addEventListener('click', () => setZoom(zoom * 1.5));
@@ -316,7 +521,10 @@ window.addEventListener('resize', () => {
 (async () => {
   try {
     db = await openDB();
+    // データが自動で消されにくくなるようブラウザに依頼する（対応ブラウザのみ）
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     pins = await tx('pins', 'readonly', (s) => s.getAll());
+    photos = await tx('photos', 'readonly', (s) => s.getAll());
     const drawing = await tx('drawings', 'readonly', (s) => s.get(DRAWING_ID));
     if (drawing) await showPdf(drawing.data);
     select(null, false);
