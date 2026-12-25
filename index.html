@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>現場写真台帳</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex; flex-direction: column;
+    height: 100vh; height: 100dvh;
+    font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Meiryo", sans-serif;
+    touch-action: manipulation;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px; background: #1f2937; color: #fff;
+  }
+  .spacer { flex: 1; }
+  button, .btn {
+    font-size: 16px; padding: 8px 14px; border: 0; border-radius: 6px;
+    background: #e5e7eb; color: #111; cursor: pointer;
+  }
+  button.on { background: #f59e0b; }
+  button.danger { background: #fee2e2; color: #b91c1c; }
+  main { flex: 1; display: flex; min-height: 0; }
+
+  /* 図面エリア */
+  #viewer { flex: 1; overflow: auto; background: #6b7280; padding: 10px; }
+  #empty { color: #fff; text-align: center; margin-top: 80px; font-size: 18px; }
+  #stage { position: relative; margin: 0 auto; background: #fff; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+  #stage.adding { cursor: crosshair; }
+  .pin {
+    position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 50%; border: 2px solid #fff;
+    background: #dc2626; color: #fff; font-size: 14px; font-weight: bold;
+    box-shadow: 0 1px 4px rgba(0,0,0,.5); cursor: pointer;
+    user-select: none; -webkit-user-select: none;
+  }
+  .pin.selected { background: #2563eb; z-index: 1; }
+
+  /* 右側パネル */
+  aside {
+    width: 300px; display: flex; flex-direction: column;
+    background: #f9fafb; border-left: 1px solid #d1d5db;
+  }
+  aside h2 { font-size: 15px; margin: 0; padding: 10px; background: #e5e7eb; }
+  #detail { border-bottom: 1px solid #d1d5db; }
+  #detail .body { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  input[type="text"], textarea {
+    font-size: 16px; padding: 8px; width: 100%;
+    border: 1px solid #9ca3af; border-radius: 6px; font-family: inherit;
+  }
+  #list { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+  #list li { padding: 12px 10px; border-bottom: 1px solid #e5e7eb; cursor: pointer; }
+  #list li.selected { background: #dbeafe; }
+</style>
+</head>
+<body>
+
+<header>
+  <label class="btn">図面PDFを開く
+    <input type="file" id="file" accept="application/pdf" hidden>
+  </label>
+  <button id="addBtn">＋ ピン追加</button>
+  <span class="spacer"></span>
+  <button id="zoomOut">－</button>
+  <span id="zoomLabel">100%</span>
+  <button id="zoomIn">＋</button>
+</header>
+
+<main>
+  <div id="viewer">
+    <div id="empty">「図面PDFを開く」から平面図のPDFを選んでください</div>
+    <div id="stage" hidden></div>
+  </div>
+  <aside>
+    <div id="detail" hidden>
+      <h2>ピン <span id="dNo"></span> の内容</h2>
+      <div class="body">
+        <input type="text" id="dTitle" placeholder="タイトル（例：1階廊下 ひび割れ）">
+        <textarea id="dMemo" rows="4" placeholder="メモ"></textarea>
+        <button id="dDelete" class="danger">このピンを削除</button>
+      </div>
+    </div>
+    <h2>ピン一覧（<span id="count">0</span>件）</h2>
+    <ul id="list"></ul>
+  </aside>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+<script>
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/';
+pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.js';
+
+const DRAWING_ID = 'main';        // 今は図面1枚だけ。後のステップで複数対応にする
+const MAX_PIXELS = 12000000;      // iPadのメモリ制限対策（描画サイズの上限）
+
+const $ = (id) => document.getElementById(id);
+const viewer = $('viewer');
+const stage = $('stage');
+
+let db = null;
+let page = null;        // 表示中のPDFページ
+let zoom = 1;
+let pins = [];
+let selectedId = null;
+let adding = false;
+let renderSeq = 0;
+
+/* ---------- データ保存（IndexedDB） ---------- */
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('genba-app', 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore('drawings', { keyPath: 'id' });
+      req.result.createObjectStore('pins', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function tx(store, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(store, mode);
+    const req = fn(t.objectStore(store));
+    t.oncomplete = () => resolve(req.result);
+    t.onerror = () => reject(t.error);
+  });
+}
+
+/* ---------- 図面の表示 ---------- */
+async function showPdf(buffer) {
+  const pdf = await pdfjsLib.getDocument({
+    data: buffer.slice(0),                      // コピーを渡す（元データを保存用に残すため）
+    cMapUrl: PDFJS + 'cmaps/',                  // 日本語フォント対策
+    cMapPacked: true,
+    standardFontDataUrl: PDFJS + 'standard_fonts/'
+  }).promise;
+  page = await pdf.getPage(1);                  // 今は1ページ目のみ
+  zoom = 1;
+  $('zoomLabel').textContent = '100%';
+  $('empty').hidden = true;
+  stage.hidden = false;
+  await renderPage();
+}
+
+async function renderPage() {
+  if (!page) return;
+  const seq = ++renderSeq;
+  const base = page.getViewport({ scale: 1 });
+  const fit = (viewer.clientWidth - 20) / base.width;   // 100% = 横幅ぴったり
+  const cssScale = fit * zoom;
+  stage.style.width = Math.round(base.width * cssScale) + 'px';
+  stage.style.height = Math.round(base.height * cssScale) + 'px';
+
+  let scale = cssScale * (window.devicePixelRatio || 1);
+  scale = Math.min(scale, Math.sqrt(MAX_PIXELS / (base.width * base.height)));
+  const vp = page.getViewport({ scale: scale });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.floor(vp.width);
+  canvas.height = Math.floor(vp.height);
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+
+  if (seq !== renderSeq) { canvas.width = 0; return; }  // 古い描画は捨てる
+  const old = stage.querySelector('canvas');
+  if (old) { old.width = 0; old.remove(); }
+  stage.prepend(canvas);
+}
+
+function setZoom(z) {
+  if (!page) return;
+  const cx = (viewer.scrollLeft + viewer.clientWidth / 2) / viewer.scrollWidth;
+  const cy = (viewer.scrollTop + viewer.clientHeight / 2) / viewer.scrollHeight;
+  zoom = Math.min(8, Math.max(0.5, z));
+  $('zoomLabel').textContent = Math.round(zoom * 100) + '%';
+  renderPage();
+  viewer.scrollLeft = cx * viewer.scrollWidth - viewer.clientWidth / 2;
+  viewer.scrollTop = cy * viewer.scrollHeight - viewer.clientHeight / 2;
+}
+
+/* ---------- ピン ---------- */
+function renderPins() {
+  stage.querySelectorAll('.pin').forEach((el) => el.remove());
+  for (const pin of pins) {
+    const el = document.createElement('div');
+    el.className = 'pin' + (pin.id === selectedId ? ' selected' : '');
+    el.textContent = pin.no;
+    el.style.left = (pin.x * 100) + '%';     // 0〜1の座標を％で配置 → 拡大してもずれない
+    el.style.top = (pin.y * 100) + '%';
+    el.addEventListener('click', (e) => { e.stopPropagation(); select(pin.id, false); });
+    stage.appendChild(el);
+  }
+}
+
+function renderList() {
+  const list = $('list');
+  list.innerHTML = '';
+  $('count').textContent = pins.length;
+  const sorted = pins.slice().sort((a, b) => a.no - b.no);
+  for (const pin of sorted) {
+    const li = document.createElement('li');
+    li.className = pin.id === selectedId ? 'selected' : '';
+    li.textContent = pin.no + '　' + (pin.title || '（タイトルなし）');
+    li.addEventListener('click', () => select(pin.id, true));
+    list.appendChild(li);
+  }
+}
+
+function renderDetail() {
+  const pin = pins.find((p) => p.id === selectedId);
+  $('detail').hidden = !pin;
+  if (!pin) return;
+  $('dNo').textContent = pin.no;
+  $('dTitle').value = pin.title;
+  $('dMemo').value = pin.memo;
+}
+
+function select(id, scrollToPin) {
+  selectedId = id;
+  renderPins(); renderList(); renderDetail();
+  if (scrollToPin) {
+    const el = stage.querySelector('.pin.selected');
+    if (el) el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+}
+
+function setAdding(on) {
+  adding = on;
+  $('addBtn').classList.toggle('on', on);
+  $('addBtn').textContent = on ? '図面をタップして配置（やめる）' : '＋ ピン追加';
+  stage.classList.toggle('adding', on);
+}
+
+async function updateSelected(patch) {
+  const pin = pins.find((p) => p.id === selectedId);
+  if (!pin) return;
+  Object.assign(pin, patch);
+  renderList();
+  await tx('pins', 'readwrite', (s) => s.put(pin));
+}
+
+/* ---------- 操作 ---------- */
+$('file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (pins.length && !confirm('図面を入れ替えると、今あるピンはすべて削除されます。よろしいですか？')) {
+    e.target.value = '';
+    return;
+  }
+  const buffer = await file.arrayBuffer();
+  e.target.value = '';
+  try {
+    await showPdf(buffer);
+  } catch (err) {
+    console.error(err);
+    alert('PDFを開けませんでした。');
+    return;
+  }
+  await tx('drawings', 'readwrite', (s) => s.put({ id: DRAWING_ID, name: file.name, data: buffer }));
+  await tx('pins', 'readwrite', (s) => s.clear());
+  pins = [];
+  select(null, false);
+});
+
+$('addBtn').addEventListener('click', () => {
+  if (!page) { alert('先に図面PDFを開いてください。'); return; }
+  setAdding(!adding);
+});
+
+stage.addEventListener('click', async (e) => {
+  if (!adding) return;
+  const r = stage.getBoundingClientRect();
+  const pin = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+    drawingId: DRAWING_ID,
+    no: pins.reduce((max, p) => Math.max(max, p.no), 0) + 1,
+    x: (e.clientX - r.left) / r.width,      // 図面上の位置を0〜1で保存
+    y: (e.clientY - r.top) / r.height,
+    title: '',
+    memo: '',
+    createdAt: Date.now()
+  };
+  pins.push(pin);
+  await tx('pins', 'readwrite', (s) => s.put(pin));
+  setAdding(false);
+  select(pin.id, false);
+});
+
+$('dTitle').addEventListener('input', () => updateSelected({ title: $('dTitle').value }));
+$('dMemo').addEventListener('input', () => updateSelected({ memo: $('dMemo').value }));
+
+$('dDelete').addEventListener('click', async () => {
+  const pin = pins.find((p) => p.id === selectedId);
+  if (!pin || !confirm('ピン ' + pin.no + ' を削除しますか？')) return;
+  pins = pins.filter((p) => p.id !== pin.id);
+  await tx('pins', 'readwrite', (s) => s.delete(pin.id));
+  select(null, false);
+});
+
+$('zoomIn').addEventListener('click', () => setZoom(zoom * 1.5));
+$('zoomOut').addEventListener('click', () => setZoom(zoom / 1.5));
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(renderPage, 200);
+});
+
+/* ---------- 起動 ---------- */
+(async () => {
+  try {
+    db = await openDB();
+    pins = await tx('pins', 'readonly', (s) => s.getAll());
+    const drawing = await tx('drawings', 'readonly', (s) => s.get(DRAWING_ID));
+    if (drawing) await showPdf(drawing.data);
+    select(null, false);
+  } catch (err) {
+    console.error(err);
+    alert('起動時にエラーが発生しました：' + err.message);
+  }
+})();
+</script>
+</body>
+</html>
