@@ -2223,3 +2223,232 @@ window.addEventListener('resize', () => {
 })();
 </script>
 <!-- ===== バックアップ機能（ここまで） ===== -->
+<!-- ===== 現場一覧（ここから） ===== -->
+<script>
+(function () {
+  const MAGIC = 'GENBAST1';   // 現場ごとのファイル（全体バックアップと区別する）
+  let site = null;            // 開いている現場
+  $('ver').textContent = $('ver').textContent.replace(/ver [\d.]+/, 'ver 8.0');
+
+  const el = (tag, text, cls, fn) => {
+    const e = document.createElement(tag);
+    if (text) e.textContent = text;
+    if (cls) e.className = cls;
+    if (fn) e.addEventListener('click', () => Promise.resolve(fn()).catch(fail));
+    return e;
+  };
+  const fail = (e) => alert('失敗しました：' + ((e && e.message) || e));
+  const getAll = (n) => tx(n, 'readonly', (s) => s.getAll());
+  const put = (n, v) => tx(n, 'readwrite', (s) => s.put(v));
+
+  const menu = el('div');
+  menu.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:25;overflow:auto;background:#f3f4f6;padding:calc(16px + var(--sat)) 16px 16px';
+  const wrap = el('div');
+  wrap.style.cssText = 'max-width:700px;margin:0 auto;display:flex;flex-direction:column;gap:10px';
+  const fileInput = el('input');
+  fileInput.type = 'file';
+  fileInput.hidden = true;
+  const list = el('div');
+  list.style.cssText = 'display:flex;flex-direction:column;gap:10px';
+  const bar = el('div');
+  bar.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
+  bar.append(el('button', '＋ 現場追加', 'primary', addSite),
+    el('button', '現場を読み込む', '', () => fileInput.click()));
+  const full = [...document.querySelectorAll('header button')].find((b) => b.textContent === 'バックアップ');
+  if (full) { full.textContent = '全データのバックアップ'; bar.append(full); }
+  wrap.append(el('h2', '現場一覧'), bar, list, fileInput);
+  menu.append(wrap);
+  document.body.append(menu);
+
+  const home = el('button', '現場一覧', '', showMenu);
+  document.querySelector('header').prepend(home);
+
+  /* 現場の情報（全体バックアップにも入るよう inks に保存） */
+  async function getSites() {
+    let sites = (await getAll('inks')).filter((r) => r.id.startsWith('site:'));
+    const orphan = (await getAll('drawings')).filter((d) => !sites.some((s) => s.id === d.siteId));
+    if (orphan.length) {        // 今までの図面は「現場1」にまとめる
+      let first = sites[0];
+      if (!first) {
+        first = { id: 'site:' + newId(), name: '現場1', createdAt: Date.now() };
+        await put('inks', first);
+        sites = [first];
+      }
+      for (const d of orphan) { d.siteId = first.id; await put('drawings', d); }
+    }
+    return sites.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async function showMenu() {
+    if (inking()) return;
+    const sites = await getSites();
+    const all = await getAll('drawings');
+    list.innerHTML = '';
+    for (const s of sites) {
+      const mine = all.filter((d) => d.siteId === s.id);
+      const ids = new Set(mine.map((d) => d.id));
+      const card = el('div');
+      card.style.cssText = 'background:#fff;border:1px solid #d1d5db;border-radius:10px;padding:12px;display:flex;flex-wrap:wrap;align-items:center;gap:8px';
+      const name = el('button', s.name, 'primary', () => openSite(s));
+      name.style.cssText = 'flex:1 1 100%;text-align:left;font-size:18px';
+      card.append(name,
+        el('span', '図面' + mine.length + '枚／ピン' + pins.filter((p) => ids.has(p.drawingId)).length + '件'),
+        el('span', '', 'spacer'),
+        el('button', '名前変更', 'small', () => rename(s)),
+        el('button', '書き出し', 'small', () => exportSite(s)),
+        el('button', '削除', 'small danger', () => removeSite(s)));
+      list.append(card);
+    }
+    if (!sites.length) list.append(el('p', '「＋ 現場追加」から現場を作ってください。'));
+    menu.hidden = false;
+  }
+
+  async function openSite(s) {
+    site = s;
+    drawings = (await getAll('drawings')).filter((d) => d.siteId === s.id);
+    sortDrawings();
+    setDrawMode(false);
+    $('lgTitle').value = s.name;    // 台帳の工事名は現場名
+    menu.hidden = true;
+    if (drawings.length) await showDrawing(drawings[0].id);
+    else showNoDrawing();
+  }
+
+  async function addSite() {
+    const name = (prompt('現場名を入力してください') || '').trim();
+    if (!name) return;
+    await put('inks', { id: 'site:' + newId(), name: name, createdAt: Date.now() });
+    await showMenu();
+  }
+
+  async function rename(s) {
+    const name = (prompt('現場名を入力してください', s.name) || '').trim();
+    if (!name) return;
+    s.name = name;
+    await put('inks', s);
+    await showMenu();
+  }
+
+  // 追加した図面に、開いている現場の印を付ける
+  const addOrig = addDrawingFiles;
+  addDrawingFiles = async (files) => {
+    const id = site.id;
+    home.disabled = true;
+    try {
+      await addOrig(files);
+      for (const d of drawings) if (!d.siteId) { d.siteId = id; await put('drawings', d); }
+    } finally {
+      home.disabled = false;
+    }
+  };
+
+  /* 1つの現場に含まれるデータを集める */
+  async function collect(siteId) {
+    const out = {};
+    out.drawings = (await getAll('drawings')).filter((d) => d.siteId === siteId);
+    const dIds = new Set(out.drawings.map((d) => d.id));
+    const fIds = new Set(out.drawings.map((d) => d.fileId));
+    out.pins = (await getAll('pins')).filter((p) => dIds.has(p.drawingId));
+    const pIds = new Set(out.pins.map((p) => p.id));
+    out.photos = (await getAll('photos')).filter((p) => pIds.has(p.pinId));
+    const phIds = new Set(out.photos.map((p) => p.id));
+    out.pdfFiles = (await getAll('pdfFiles')).filter((f) => fIds.has(f.id));
+    out.photoFiles = (await getAll('photoFiles')).filter((f) => phIds.has(f.id));
+    out.inks = (await getAll('inks')).filter((r) => r.id === siteId
+      || dIds.has(r.id.replace('drawing:', '')) || phIds.has(r.id.replace('photo:', '')));
+    return out;
+  }
+
+  // まとめて削除・追加する（途中で失敗したら元のまま）
+  function replaceData(del, add) {
+    return new Promise((resolve, reject) => {
+      const names = ['drawings', 'pdfFiles', 'pins', 'photos', 'photoFiles', 'inks'];
+      const t = db.transaction(names, 'readwrite');
+      t.oncomplete = resolve;
+      t.onabort = t.onerror = () => reject(t.error || new Error('保存できませんでした'));
+      try {
+        for (const n of names) {
+          const s = t.objectStore(n);
+          if (del) del[n].forEach((r) => s.delete(r.id));
+          if (add) add[n].forEach((r) => s.put(r));
+        }
+      } catch (err) { t.abort(); reject(err); }
+    });
+  }
+
+  async function reloadData() {
+    pins = await getAll('pins');
+    photos = await getAll('photos');
+    await showMenu();
+  }
+
+  async function removeSite(s) {
+    if (!confirm('現場「' + s.name + '」を削除しますか？\n図面・ピン・写真もすべて消えます。')) return;
+    await replaceData(await collect(s.id), null);
+    await reloadData();
+  }
+
+  async function exportSite(s) {
+    const stores = await collect(s.id);
+    const bins = [];
+    for (const n in stores) {
+      stores[n] = stores[n].map((r) => {
+        if (!(r.data instanceof ArrayBuffer)) return r;
+        bins.push(new Blob([r.data]));
+        return Object.assign({}, r, { data: { bin: bins.length - 1 } });
+      });
+    }
+    const json = new Blob([JSON.stringify({ siteId: s.id, stores: stores, sizes: bins.map((b) => b.size) })]);
+    const file = new File([MAGIC, new Uint32Array([json.size]), json, ...bins],
+      s.name.replace(/[\\\/:*?"<>|]/g, '_') + '_' + new Date().toLocaleDateString('sv-SE') + '.genbasite',
+      { type: 'application/octet-stream' });
+    // 共有画面は、ボタンを押した直後でないと開けないので、もう一度押してもらう
+    const save = el('button', '「' + file.name + '」の保存先を選ぶ', 'primary', async () => {
+      try {
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file] });
+        } else {
+          const a = el('a');
+          a.href = URL.createObjectURL(file);
+          a.download = file.name;
+          a.click();
+        }
+        save.remove();
+      } catch (e) {
+        if (e.name !== 'AbortError') throw e;
+      }
+    });
+    bar.after(save);
+    menu.scrollTop = 0;
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const f = fileInput.files[0];
+    fileInput.value = '';
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const text = (a, b) => new TextDecoder().decode(buf.slice(a, b));
+      if (buf.byteLength < 12 || text(0, 8) !== MAGIC) throw new Error('現場の書き出しファイルではありません');
+      const len = new Uint32Array(buf.slice(8, 12))[0];
+      const info = JSON.parse(text(12, 12 + len));
+      let pos = 12 + len;
+      const bins = info.sizes.map((n) => buf.slice(pos, pos += n));
+      if (pos !== buf.byteLength) throw new Error('ファイルが壊れています');
+      for (const n in info.stores) {
+        for (const r of info.stores[n]) if (r.data && r.data.bin !== undefined) r.data = bins[r.data.bin];
+      }
+      const exists = (await getSites()).some((s) => s.id === info.siteId);
+      if (exists && !confirm('同じ現場があります。ファイルの内容に置き換えますか？')) return;
+      await replaceData(exists ? await collect(info.siteId) : null, info.stores);
+      await reloadData();
+      alert('読み込みました。');
+    } catch (err) { fail(err); }
+  });
+
+  // 本体の読み込みが終わるのを少し待ってから、一覧を表示
+  const start = () => db ? setTimeout(() => showMenu().catch(fail), 500) : setTimeout(start, 100);
+  start();
+})();
+</script>
+<!-- ===== 現場一覧（ここまで） ===== -->
