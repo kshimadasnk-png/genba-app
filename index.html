@@ -19,6 +19,7 @@
     padding: 8px; background: #1f2937; color: #fff;
   }
   .spacer { flex: 1; }
+  .ver { font-size: 12px; opacity: .6; }
   button, .btn {
     font-size: 16px; padding: 8px 14px; border: 0; border-radius: 6px;
     background: #e5e7eb; color: #111; cursor: pointer;
@@ -99,14 +100,14 @@
     display: flex; flex-direction: column; background: #111;
   }
   #editBody {
-    flex: 1; min-height: 0; overflow: hidden;
-    display: flex; align-items: center; justify-content: center;
+    flex: 1; min-height: 0; overflow: auto;
+    display: flex; padding: 10px;
   }
   #editBody, #editBody * {
     touch-action: none;
     user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   }
-  #editWrap { position: relative; }
+  #editWrap { position: relative; flex: none; margin: auto; }
   #editWrap img { display: block; width: 100%; height: 100%; pointer-events: none; }
   #editInk { position: absolute; left: 0; top: 0; width: 100%; height: 100%; cursor: crosshair; }
 </style>
@@ -120,6 +121,7 @@
   <button id="addBtn">＋ ピン追加</button>
   <button id="drawBtn">手書き</button>
   <span class="spacer"></span>
+  <span class="ver">ver 3.1</span>
   <button id="zoomOut">－</button>
   <span id="zoomLabel">100%</span>
   <button id="zoomIn">＋</button>
@@ -172,11 +174,14 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.js';
 
 const DRAWING_ID = 'main';        // 今は図面1枚だけ。後のステップで複数対応にする
 const MAX_PIXELS = 12000000;      // iPadのメモリ制限対策（描画サイズの上限）
+const INK_MAX_PIXELS = 8000000;   // 写真の手書きキャンバスの上限
 const PIN_SIZE = 32;              // ピンの基本の大きさ（px）
 const PIN_GROW_MAX = 2;           // 拡大時にピンが最大何倍まで大きくなるか
 const PHOTO_MAX = 1600;           // 写真の長辺の最大サイズ（px）
 const THUMB_MAX = 600;            // 右側に出す写真の表示用サイズ（px）
+const EDIT_ZOOM_MAX = 6;          // 写真の画面の最大倍率
 const ERASER_RADIUS = 14;         // 消しゴムの当たり判定の半径（px）
+const PALM_GUARD_MS = 800;        // ペンで描いた直後、指でのボタン操作を無視する時間（ミリ秒）
 const INK_COLORS = [['赤', '#dc2626'], ['青', '#2563eb'], ['黒', '#111827'], ['緑', '#16a34a']];
 // 線の太さ（図面や写真の長辺に対する割合）
 const INK_WIDTHS = [['細', 0.002], ['中', 0.004], ['太', 0.008]];
@@ -197,6 +202,8 @@ let renderSeq = 0;
 let photoSeq = 0;
 let editPhoto = null;   // 拡大表示中の写真
 let editUrl = null;
+let editZoom = 1;       // 写真の画面の倍率
+let lastPenAt = -Infinity;   // 最後にペンが画面に触れていた時刻
 
 // 手書きの道具の状態（図面と写真で共通）
 const ink = { tool: 'pen', color: INK_COLORS[0][1], width: INK_WIDTHS[1][1], finger: false };
@@ -282,6 +289,10 @@ function hitStroke(s, px, py, w, h) {
   return false;
 }
 
+function markPen(e) {
+  if (e.pointerType === 'pen') lastPenAt = performance.now();
+}
+
 // キャンバスに手書き機能を付ける（図面用と写真用で共通）
 function createInkLayer(canvas, opts) {
   const ctx = canvas.getContext('2d');
@@ -289,6 +300,8 @@ function createInkLayer(canvas, opts) {
   let undoStack = [];
   let cur = null;         // 描いている途中の線
   let activeId = null;    // 描いている途中のポインタ
+  let activeType = '';
+  let rect = null;        // 描き始めたときのキャンバスの位置（毎回測らないよう覚えておく）
   let erasing = false;
   let erased = false;
 
@@ -317,14 +330,34 @@ function createInkLayer(canvas, opts) {
     strokes = keep;
     redraw();
   }
+  function endStroke() {
+    activeId = null;
+    if (cur) {
+      pushUndo();
+      strokes = strokes.concat([cur]);
+      cur = null;
+      opts.onChange(strokes);
+    } else if (erased) {
+      opts.onChange(strokes);
+    }
+    erasing = false;
+    erased = false;
+  }
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (activeId !== null || !opts.canDraw(e)) return;
+    if (!opts.canDraw(e)) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activeId !== null) {
+      if (!e.isPrimary || e.pointerType !== activeType) return;
+      endStroke();        // 終了の合図が届かなかった線があれば、ここで確定する
+    }
     const r = canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
     e.preventDefault();
+    markPen(e);
+    rect = r;
     activeId = e.pointerId;
+    activeType = e.pointerType;
     try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     erasing = ink.tool === 'eraser';
     erased = false;
@@ -336,8 +369,8 @@ function createInkLayer(canvas, opts) {
   canvas.addEventListener('pointermove', (e) => {
     if (e.pointerId !== activeId) return;
     e.preventDefault();
-    const r = canvas.getBoundingClientRect();
-    if (!r.width || !r.height) return;
+    markPen(e);
+    const r = rect;
     const co = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     const events = co.length ? co : [e];
     if (erasing) {
@@ -358,20 +391,17 @@ function createInkLayer(canvas, opts) {
 
   function finish(e) {
     if (e.pointerId !== activeId) return;
-    activeId = null;
-    if (cur) {
-      pushUndo();
-      strokes = strokes.concat([cur]);
-      cur = null;
-      opts.onChange(strokes);
-    } else if (erased) {
-      opts.onChange(strokes);
-    }
-    erasing = false;
-    erased = false;
+    markPen(e);
+    endStroke();
   }
   canvas.addEventListener('pointerup', finish);
   canvas.addEventListener('pointercancel', finish);
+  canvas.addEventListener('lostpointercapture', finish);
+
+  // iPadの「スクリブル」などがペンの反応を遅らせるのを防ぐ
+  for (const type of ['touchstart', 'touchmove']) {
+    canvas.addEventListener(type, (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+  }
 
   return {
     getStrokes: () => strokes,
@@ -406,7 +436,28 @@ const photoLayer = createInkLayer($('editInk'), {
   onChange: (strokes) => { if (editPhoto) saveInk('photo:' + editPhoto.id, strokes); }
 });
 
-// 道具バーを作る
+/* ---------- ボタンの誤作動防止 ---------- */
+// ペンで描いている最中と直後は、指（手のひら）でのボタン操作を無視する
+const inking = () => drawLayer.isDrawing() || photoLayer.isDrawing();
+const penRecent = () => performance.now() - lastPenAt < PALM_GUARD_MS;
+const taps = new WeakMap();
+const findButton = (e) => (e.target && e.target.closest) ? e.target.closest('button, .btn') : null;
+
+document.addEventListener('pointerdown', (e) => {
+  const btn = findButton(e);
+  if (btn) taps.set(btn, { touch: e.pointerType === 'touch', suspect: inking() || penRecent() });
+}, true);
+document.addEventListener('click', (e) => {
+  const btn = findButton(e);
+  if (!btn) return;
+  const tap = taps.get(btn);
+  if (tap && tap.touch && (tap.suspect || inking() || penRecent())) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
+
+/* ---------- 道具バー ---------- */
 const inkButtons = [];
 function syncInkBars() {
   for (const x of inkButtons) x.el.classList.toggle('on', x.isOn());
@@ -448,12 +499,24 @@ function buildInkBar(bar, layer) {
 buildInkBar($('drawBar'), drawLayer);
 buildInkBar($('editBar'), photoLayer);
 {
+  // 写真の画面用：拡大縮小と「閉じる」
+  const bar = $('editBar');
+  const button = (label, onClick) => {
+    const el = document.createElement('button');
+    el.textContent = label;
+    el.addEventListener('click', onClick);
+    bar.appendChild(el);
+  };
   const sp = document.createElement('span');
   sp.className = 'spacer';
-  const close = document.createElement('button');
-  close.textContent = '閉じる';
-  close.addEventListener('click', () => closeEditor());
-  $('editBar').append(sp, close);
+  bar.appendChild(sp);
+  button('－', () => setEditZoom(editZoom / 1.5));
+  const label = document.createElement('span');
+  label.id = 'editZoomLabel';
+  label.textContent = '100%';
+  bar.appendChild(label);
+  button('＋', () => setEditZoom(editZoom * 1.5));
+  button('閉じる', () => closeEditor());
 }
 syncInkBars();
 
@@ -532,9 +595,61 @@ function setZoom(z) {
   viewer.scrollTop = cy * viewer.scrollHeight - viewer.clientHeight / 2;
 }
 
-/* ---------- 指での移動とピンチ拡大 ---------- */
-const touches = new Map();    // 図面に触れている指（ポインタID → 位置）
-let pinch = null;
+/* ---------- 指での移動とピンチ拡大（図面と写真で共通） ---------- */
+function createNav(box, target, opts) {
+  const touches = new Map();    // 触れている指（ポインタID → 位置）
+  let pinch = null;
+
+  box.addEventListener('pointerdown', (e) => {
+    if (!opts.canNav(e)) return;
+    if (e.isPrimary) {                                  // 最初の指なら、残っている情報を掃除
+      touches.clear();
+      if (pinch) { pinch = null; opts.onZoomEnd(); }
+    }
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size === 2) {
+      const [a, b] = Array.from(touches.values());
+      const r = target.getBoundingClientRect();
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      pinch = {
+        dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        zoom: opts.getZoom(),
+        fx: (mx - r.left) / r.width,                    // 2本の指の中心が画像のどこにあるか
+        fy: (my - r.top) / r.height
+      };
+    }
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    const t = touches.get(e.pointerId);
+    if (!t) return;
+    const dx = e.clientX - t.x, dy = e.clientY - t.y;
+    t.x = e.clientX;
+    t.y = e.clientY;
+    if (opts.isBusy()) return;                          // ペンで描いている間は動かさない
+    if (touches.size === 1) {
+      box.scrollLeft -= dx;
+      box.scrollTop -= dy;
+    } else if (touches.size === 2 && pinch) {
+      const [a, b] = Array.from(touches.values());
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      opts.setZoom(pinch.zoom * Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist);
+      const r = target.getBoundingClientRect();
+      box.scrollLeft += r.left + pinch.fx * r.width - mx;    // 指の中心がずれないよう補正
+      box.scrollTop += r.top + pinch.fy * r.height - my;
+    }
+  });
+
+  function end(e) {
+    if (!touches.delete(e.pointerId)) return;
+    if (pinch && touches.size < 2) {
+      pinch = null;
+      opts.onZoomEnd();                                 // 指を離したらきれいに描き直す
+    }
+  }
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
 
 function isNavPointer(e) {
   if (e.pointerType === 'mouse') return false;          // マウスはスクロールバーやホイールで操作
@@ -542,56 +657,22 @@ function isNavPointer(e) {
   return e.pointerType === 'touch' && !ink.finger;      // 手書き中は指だけが移動
 }
 
-viewer.addEventListener('pointerdown', (e) => {
-  if (!page || !isNavPointer(e) || drawLayer.isDrawing()) return;
-  if (e.isPrimary) {                                    // 最初の指なら、残っている情報を掃除
-    touches.clear();
-    if (pinch) { pinch = null; renderPage(); }
-  }
-  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (touches.size === 2) {
-    const [a, b] = Array.from(touches.values());
-    const r = stage.getBoundingClientRect();
-    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-    pinch = {
-      dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
-      zoom: zoom,
-      fx: (mx - r.left) / r.width,                      // 2本の指の中心が図面のどこにあるか
-      fy: (my - r.top) / r.height
-    };
-  }
+// 図面
+createNav(viewer, stage, {
+  canNav: (e) => !!page && isNavPointer(e) && !drawLayer.isDrawing(),
+  isBusy: () => drawLayer.isDrawing(),
+  getZoom: () => zoom,
+  setZoom: (z) => { zoom = clampZoom(z); layoutStage(); },
+  onZoomEnd: () => renderPage()
 });
-
-window.addEventListener('pointermove', (e) => {
-  const t = touches.get(e.pointerId);
-  if (!t) return;
-  const dx = e.clientX - t.x, dy = e.clientY - t.y;
-  t.x = e.clientX;
-  t.y = e.clientY;
-  if (drawLayer.isDrawing()) return;                    // ペンで描いている間は動かさない
-  if (touches.size === 1) {
-    viewer.scrollLeft -= dx;
-    viewer.scrollTop -= dy;
-  } else if (touches.size === 2 && pinch) {
-    const [a, b] = Array.from(touches.values());
-    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-    zoom = clampZoom(pinch.zoom * Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist);
-    layoutStage();
-    const r = stage.getBoundingClientRect();
-    viewer.scrollLeft += r.left + pinch.fx * r.width - mx;   // 指の中心がずれないよう補正
-    viewer.scrollTop += r.top + pinch.fy * r.height - my;
-  }
+// 写真の画面
+createNav($('editBody'), $('editWrap'), {
+  canNav: (e) => e.pointerType === 'touch' && !ink.finger && !photoLayer.isDrawing(),
+  isBusy: () => photoLayer.isDrawing(),
+  getZoom: () => editZoom,
+  setZoom: (z) => { editZoom = clampEditZoom(z); layoutEditor(); },
+  onZoomEnd: () => renderEditor()
 });
-
-function navEnd(e) {
-  if (!touches.delete(e.pointerId)) return;
-  if (pinch && touches.size < 2) {
-    pinch = null;
-    renderPage();                                       // 指を離したらきれいに描き直す
-  }
-}
-window.addEventListener('pointerup', navEnd);
-window.addEventListener('pointercancel', navEnd);
 
 /* ---------- ピン ---------- */
 function renderPins() {
@@ -830,28 +911,55 @@ async function openEditor(ph) {
       img.src = editUrl;
     });
     editPhoto = ph;
+    editZoom = 1;
     photoLayer.setStrokes(rec ? rec.strokes : []);
     $('editor').hidden = false;
-    layoutEditor();
+    renderEditor();
+    $('editBody').scrollLeft = 0;
+    $('editBody').scrollTop = 0;
   } catch (err) {
     console.error(err);
     alert('写真を開けませんでした。');
   }
 }
 
-// 写真を画面に収まる大きさで表示する
+function clampEditZoom(z) {
+  return Math.min(EDIT_ZOOM_MAX, Math.max(1, z));
+}
+
+// 写真の表示サイズだけを変える（100% = 画面に収まる大きさ）
 function layoutEditor() {
-  if ($('editor').hidden) return;
+  if ($('editor').hidden) return null;
   const img = $('editImg');
-  if (!img.naturalWidth) return;
+  if (!img.naturalWidth) return null;
   const body = $('editBody');
-  const k = Math.min((body.clientWidth - 20) / img.naturalWidth, (body.clientHeight - 20) / img.naturalHeight);
-  const w = Math.max(1, Math.floor(img.naturalWidth * k));
-  const h = Math.max(1, Math.floor(img.naturalHeight * k));
+  const fit = Math.min((body.clientWidth - 20) / img.naturalWidth, (body.clientHeight - 20) / img.naturalHeight);
+  const w = Math.max(1, Math.round(img.naturalWidth * fit * editZoom));
+  const h = Math.max(1, Math.round(img.naturalHeight * fit * editZoom));
   $('editWrap').style.width = w + 'px';
   $('editWrap').style.height = h + 'px';
-  const dpr = window.devicePixelRatio || 1;
-  photoLayer.resize(Math.round(w * dpr), Math.round(h * dpr));
+  $('editZoomLabel').textContent = Math.round(editZoom * 100) + '%';
+  return { w: w, h: h };
+}
+
+// 手書きを今の倍率できれいに描き直す
+function renderEditor() {
+  const size = layoutEditor();
+  if (!size) return;
+  let k = window.devicePixelRatio || 1;
+  k = Math.min(k, Math.sqrt(INK_MAX_PIXELS / (size.w * size.h)));
+  photoLayer.resize(Math.max(1, Math.round(size.w * k)), Math.max(1, Math.round(size.h * k)));
+}
+
+function setEditZoom(z) {
+  if ($('editor').hidden) return;
+  const body = $('editBody');
+  const cx = (body.scrollLeft + body.clientWidth / 2) / body.scrollWidth;
+  const cy = (body.scrollTop + body.clientHeight / 2) / body.scrollHeight;
+  editZoom = clampEditZoom(z);
+  renderEditor();
+  body.scrollLeft = cx * body.scrollWidth - body.clientWidth / 2;
+  body.scrollTop = cy * body.scrollHeight - body.clientHeight / 2;
 }
 
 function closeEditor() {
@@ -950,7 +1058,7 @@ $('zoomOut').addEventListener('click', () => setZoom(zoom / 1.5));
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { renderPage(); layoutEditor(); }, 200);
+  resizeTimer = setTimeout(() => { renderPage(); renderEditor(); }, 200);
 });
 
 /* ---------- 起動 ---------- */
